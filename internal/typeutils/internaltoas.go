@@ -1,0 +1,2444 @@
+// GoToSocial
+// Copyright (C) GoToSocial Authors admin@gotosocial.org
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//
+// This program is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with this program.  If not, see <http://www.gnu.org/licenses/>.
+
+package typeutils
+
+import (
+	"context"
+	"crypto/x509"
+	"encoding/pem"
+	"errors"
+	"fmt"
+	"net/url"
+	"strconv"
+	"strings"
+
+	"code.superseriousbusiness.org/activity/pub"
+	"code.superseriousbusiness.org/activity/streams"
+	"code.superseriousbusiness.org/activity/streams/vocab"
+	"code.superseriousbusiness.org/gopkg/log"
+	"code.superseriousbusiness.org/gopkg/xslices"
+	"code.superseriousbusiness.org/gotosocial/internal/ap"
+	"code.superseriousbusiness.org/gotosocial/internal/config"
+	"code.superseriousbusiness.org/gotosocial/internal/db"
+	"code.superseriousbusiness.org/gotosocial/internal/gtscontext"
+	"code.superseriousbusiness.org/gotosocial/internal/gtserror"
+	"code.superseriousbusiness.org/gotosocial/internal/gtsmodel"
+	"code.superseriousbusiness.org/gotosocial/internal/uris"
+)
+
+func accountableForActorType(actorType gtsmodel.AccountActorType) ap.Accountable {
+	switch actorType {
+	case gtsmodel.AccountActorTypeApplication:
+		return streams.NewActivityStreamsApplication()
+	case gtsmodel.AccountActorTypeGroup:
+		return streams.NewActivityStreamsGroup()
+	case gtsmodel.AccountActorTypeOrganization:
+		return streams.NewActivityStreamsOrganization()
+	case gtsmodel.AccountActorTypePerson:
+		return streams.NewActivityStreamsPerson()
+	case gtsmodel.AccountActorTypeService:
+		return streams.NewActivityStreamsService()
+	default:
+		panic("invalid actor type")
+	}
+}
+
+// AccountToAS converts a gts model
+// account into an accountable.
+func (c *Converter) AccountToAS(
+	ctx context.Context,
+	a *gtsmodel.Account,
+) (ap.Accountable, error) {
+	// Use appropriate underlying
+	// actor type of accountable.
+	accountable := accountableForActorType(a.ActorType)
+
+	// id should be the activitypub URI of this user
+	// something like https://example.org/users/example_user
+	profileIDURI, err := url.Parse(a.URI)
+	if err != nil {
+		return nil, err
+	}
+	idProp := streams.NewJSONLDIdProperty()
+	idProp.SetIRI(profileIDURI)
+	accountable.SetJSONLDId(idProp)
+
+	// published
+	// The moment when the account was created.
+	publishedProp := streams.NewActivityStreamsPublishedProperty()
+	publishedProp.Set(a.CreatedAt)
+	accountable.SetActivityStreamsPublished(publishedProp)
+
+	// following
+	// The URI for retrieving a list of accounts this user is following
+	followingURI, err := url.Parse(a.FollowingURI)
+	if err != nil {
+		return nil, err
+	}
+	followingProp := streams.NewActivityStreamsFollowingProperty()
+	followingProp.SetIRI(followingURI)
+	accountable.SetActivityStreamsFollowing(followingProp)
+
+	// followers
+	// The URI for retrieving a list of this user's followers
+	followersURI, err := url.Parse(a.FollowersURI)
+	if err != nil {
+		return nil, err
+	}
+	followersProp := streams.NewActivityStreamsFollowersProperty()
+	followersProp.SetIRI(followersURI)
+	accountable.SetActivityStreamsFollowers(followersProp)
+
+	// inbox
+	// the activitypub inbox of this user for accepting messages
+	inboxURI, err := url.Parse(a.InboxURI)
+	if err != nil {
+		return nil, err
+	}
+	inboxProp := streams.NewActivityStreamsInboxProperty()
+	inboxProp.SetIRI(inboxURI)
+	accountable.SetActivityStreamsInbox(inboxProp)
+
+	// shared inbox -- only add this if we know for sure it has one
+	if a.SharedInboxURI != nil && *a.SharedInboxURI != "" {
+		sharedInboxURI, err := url.Parse(*a.SharedInboxURI)
+		if err != nil {
+			return nil, err
+		}
+		endpointsProp := streams.NewActivityStreamsEndpointsProperty()
+		endpoints := streams.NewActivityStreamsEndpoints()
+		sharedInboxProp := streams.NewActivityStreamsSharedInboxProperty()
+		sharedInboxProp.SetIRI(sharedInboxURI)
+		endpoints.SetActivityStreamsSharedInbox(sharedInboxProp)
+		endpointsProp.AppendActivityStreamsEndpoints(endpoints)
+		accountable.SetActivityStreamsEndpoints(endpointsProp)
+	}
+
+	// outbox
+	// the activitypub outbox of this user for serving messages
+	outboxURI, err := url.Parse(a.OutboxURI)
+	if err != nil {
+		return nil, err
+	}
+	outboxProp := streams.NewActivityStreamsOutboxProperty()
+	outboxProp.SetIRI(outboxURI)
+	accountable.SetActivityStreamsOutbox(outboxProp)
+
+	// featured posts
+	// Pinned posts.
+	featuredURI, err := url.Parse(a.FeaturedCollectionURI)
+	if err != nil {
+		return nil, err
+	}
+	featuredProp := streams.NewTootFeaturedProperty()
+	featuredProp.SetIRI(featuredURI)
+	accountable.SetTootFeatured(featuredProp)
+
+	// featuredTags
+	// NOT IMPLEMENTED
+
+	// preferredUsername
+	// Used for Webfinger lookup. Must be unique on the domain, and must correspond to a Webfinger acct: URI.
+	preferredUsernameProp := streams.NewActivityStreamsPreferredUsernameProperty()
+	preferredUsernameProp.SetXMLSchemaString(a.Username)
+	accountable.SetActivityStreamsPreferredUsername(preferredUsernameProp)
+
+	// name
+	// Used as profile display name.
+	nameProp := streams.NewActivityStreamsNameProperty()
+	if a.Username != "" {
+		nameProp.AppendXMLSchemaString(a.DisplayName)
+	} else {
+		nameProp.AppendXMLSchemaString(a.Username)
+	}
+	accountable.SetActivityStreamsName(nameProp)
+
+	// summary
+	// Used as profile bio.
+	if a.Note != "" {
+		summaryProp := streams.NewActivityStreamsSummaryProperty()
+		summaryProp.AppendXMLSchemaString(a.Note)
+		accountable.SetActivityStreamsSummary(summaryProp)
+	}
+
+	// url
+	// Used as profile link.
+	// Always set for local accounts.
+	profileURL, err := url.Parse(a.URL)
+	if err != nil {
+		return nil, err
+	}
+	ap.AppendURL(accountable, profileURL)
+
+	// manuallyApprovesFollowers
+	// Will be shown as a locked account.
+	manuallyApprovesFollowersProp := streams.NewActivityStreamsManuallyApprovesFollowersProperty()
+	manuallyApprovesFollowersProp.Set(*a.Locked)
+	accountable.SetActivityStreamsManuallyApprovesFollowers(manuallyApprovesFollowersProp)
+
+	// discoverable
+	// Will be shown in the profile directory.
+	discoverableProp := streams.NewTootDiscoverableProperty()
+	discoverableProp.Set(*a.Discoverable)
+	accountable.SetTootDiscoverable(discoverableProp)
+
+	// indexable
+	// Account has opted its posts into full-text search features.
+	indexableProp := streams.NewTootIndexableProperty()
+	indexableProp.Set(*a.Indexable)
+	accountable.SetTootIndexable(indexableProp)
+
+	// devices
+	// NOT IMPLEMENTED, probably won't implement
+
+	// alsoKnownAs
+	// Required for Move activity.
+	if l := len(a.AlsoKnownAsURIs); l != 0 {
+		alsoKnownAsURIs := make([]*url.URL, l)
+		for i, rawURL := range a.AlsoKnownAsURIs {
+			uri, err := url.Parse(rawURL)
+			if err != nil {
+				return nil, err
+			}
+
+			alsoKnownAsURIs[i] = uri
+		}
+
+		ap.SetAlsoKnownAs(accountable, alsoKnownAsURIs)
+	}
+
+	// movedTo
+	// Required for Move activity.
+	if a.MovedToURI != "" {
+		movedTo, err := url.Parse(a.MovedToURI)
+		if err != nil {
+			return nil, err
+		}
+
+		ap.SetMovedTo(accountable, movedTo)
+	}
+
+	// publicKey
+	// Required for signatures.
+	publicKeyProp := streams.NewW3IDSecurityV1PublicKeyProperty()
+
+	// create the public key
+	publicKey := streams.NewW3IDSecurityV1PublicKey()
+
+	// set ID for the public key
+	publicKeyIDProp := streams.NewJSONLDIdProperty()
+	publicKeyURI, err := url.Parse(a.PublicKeyURI)
+	if err != nil {
+		return nil, err
+	}
+	publicKeyIDProp.SetIRI(publicKeyURI)
+	publicKey.SetJSONLDId(publicKeyIDProp)
+
+	// set owner for the public key
+	publicKeyOwnerProp := streams.NewW3IDSecurityV1OwnerProperty()
+	publicKeyOwnerProp.SetIRI(profileIDURI)
+	publicKey.SetW3IDSecurityV1Owner(publicKeyOwnerProp)
+
+	// set the pem key itself
+	encodedPublicKey, err := x509.MarshalPKIXPublicKey(a.PublicKey)
+	if err != nil {
+		return nil, err
+	}
+	publicKeyBytes := pem.EncodeToMemory(&pem.Block{
+		Type:  "PUBLIC KEY",
+		Bytes: encodedPublicKey,
+	})
+	publicKeyPEMProp := streams.NewW3IDSecurityV1PublicKeyPemProperty()
+	publicKeyPEMProp.Set(string(publicKeyBytes))
+	publicKey.SetW3IDSecurityV1PublicKeyPem(publicKeyPEMProp)
+
+	// append the public key to the public key property
+	publicKeyProp.AppendW3IDSecurityV1PublicKey(publicKey)
+
+	// set the public key property on the Person
+	accountable.SetW3IDSecurityV1PublicKey(publicKeyProp)
+
+	// tags
+	tagProp := streams.NewActivityStreamsTagProperty()
+
+	// tag -- emojis
+	emojis := a.Emojis
+	if len(a.EmojiIDs) > len(emojis) {
+		emojis = []*gtsmodel.Emoji{}
+		for _, emojiID := range a.EmojiIDs {
+			emoji, err := c.state.DB.GetEmojiByID(ctx, emojiID)
+			if err != nil {
+				return nil, fmt.Errorf("AccountToAS: error getting emoji %s from database: %s", emojiID, err)
+			}
+			emojis = append(emojis, emoji)
+		}
+	}
+	for _, emoji := range emojis {
+		asEmoji, err := c.EmojiToAS(ctx, emoji)
+		if err != nil {
+			return nil, fmt.Errorf("AccountToAS: error converting emoji to AS emoji: %s", err)
+		}
+		tagProp.AppendTootEmoji(asEmoji)
+	}
+
+	// tag -- hashtags
+	// TODO
+
+	if tagProp.Len() != 0 {
+		accountable.SetActivityStreamsTag(tagProp)
+	}
+
+	// attachment
+	// Used for profile fields.
+	if len(a.Fields) != 0 {
+		attachmentProp := streams.NewActivityStreamsAttachmentProperty()
+
+		for _, field := range a.Fields {
+			propertyValue := streams.NewSchemaPropertyValue()
+
+			nameProp := streams.NewActivityStreamsNameProperty()
+			nameProp.AppendXMLSchemaString(field.Name)
+			propertyValue.SetActivityStreamsName(nameProp)
+
+			valueProp := streams.NewSchemaValueProperty()
+			valueProp.Set(field.Value)
+			propertyValue.SetSchemaValue(valueProp)
+
+			attachmentProp.AppendSchemaPropertyValue(propertyValue)
+		}
+
+		accountable.SetActivityStreamsAttachment(attachmentProp)
+	}
+
+	// endpoints
+	// NOT IMPLEMENTED -- this is for shared inbox which we don't use
+
+	// icon
+	// Used as profile avatar.
+	if a.AvatarMediaAttachmentID != "" {
+		if a.AvatarMediaAttachment == nil {
+			avatar, err := c.state.DB.GetAttachmentByID(ctx, a.AvatarMediaAttachmentID)
+			if err == nil {
+				a.AvatarMediaAttachment = avatar
+			} else {
+				log.Errorf(ctx, "error getting Avatar with id %s: %s", a.AvatarMediaAttachmentID, err)
+			}
+		}
+
+		if a.AvatarMediaAttachment != nil {
+			iconProperty := streams.NewActivityStreamsIconProperty()
+
+			iconImage := streams.NewActivityStreamsImage()
+
+			mediaType := streams.NewActivityStreamsMediaTypeProperty()
+			mediaType.Set(a.AvatarMediaAttachment.File.ContentType)
+			iconImage.SetActivityStreamsMediaType(mediaType)
+
+			avatarURLProperty := streams.NewActivityStreamsUrlProperty()
+			avatarURL, err := url.Parse(a.AvatarMediaAttachment.URL)
+			if err != nil {
+				return nil, err
+			}
+			avatarURLProperty.AppendIRI(avatarURL)
+			iconImage.SetActivityStreamsUrl(avatarURLProperty)
+
+			if a.AvatarMediaAttachment.Description != "" {
+				nameProp := streams.NewActivityStreamsNameProperty()
+				nameProp.AppendXMLSchemaString(a.AvatarMediaAttachment.Description)
+				iconImage.SetActivityStreamsName(nameProp)
+			}
+
+			iconProperty.AppendActivityStreamsImage(iconImage)
+			accountable.SetActivityStreamsIcon(iconProperty)
+		}
+	}
+
+	// image
+	// Used as profile header.
+	if a.HeaderMediaAttachmentID != "" {
+		if a.HeaderMediaAttachment == nil {
+			header, err := c.state.DB.GetAttachmentByID(ctx, a.HeaderMediaAttachmentID)
+			if err == nil {
+				a.HeaderMediaAttachment = header
+			} else {
+				log.Errorf(ctx, "error getting Header with id %s: %s", a.HeaderMediaAttachmentID, err)
+			}
+		}
+
+		if a.HeaderMediaAttachment != nil {
+			headerProperty := streams.NewActivityStreamsImageProperty()
+
+			headerImage := streams.NewActivityStreamsImage()
+
+			mediaType := streams.NewActivityStreamsMediaTypeProperty()
+			mediaType.Set(a.HeaderMediaAttachment.File.ContentType)
+			headerImage.SetActivityStreamsMediaType(mediaType)
+
+			headerURLProperty := streams.NewActivityStreamsUrlProperty()
+			headerURL, err := url.Parse(a.HeaderMediaAttachment.URL)
+			if err != nil {
+				return nil, err
+			}
+			headerURLProperty.AppendIRI(headerURL)
+			headerImage.SetActivityStreamsUrl(headerURLProperty)
+
+			if a.HeaderMediaAttachment.Description != "" {
+				nameProp := streams.NewActivityStreamsNameProperty()
+				nameProp.AppendXMLSchemaString(a.HeaderMediaAttachment.Description)
+				headerImage.SetActivityStreamsName(nameProp)
+			}
+
+			headerProperty.AppendActivityStreamsImage(headerImage)
+			accountable.SetActivityStreamsImage(headerProperty)
+		}
+	}
+
+	// Web visibility for statuses.
+	ap.SetHidesToPublicFromUnauthedWeb(accountable, *a.HidesToPublicFromUnauthedWeb)
+	ap.SetHidesCcPublicFromUnauthedWeb(accountable, *a.HidesCcPublicFromUnauthedWeb)
+
+	return accountable, nil
+}
+
+// AccountToASMinimal converts a gts model account
+// into an activity streams person or service.
+//
+// The returned account will just have the Type, Username,
+// PublicKey, and ID properties set. This is suitable for
+// serving to requesters to whom we want to give as little
+// information as possible because we don't trust them (yet).
+func (c *Converter) AccountToASMinimal(
+	ctx context.Context,
+	a *gtsmodel.Account,
+) (ap.Accountable, error) {
+	// Use appropriate underlying
+	// actor type of accountable.
+	accountable := accountableForActorType(a.ActorType)
+
+	// id should be the activitypub URI of this user
+	// something like https://example.org/users/example_user
+	profileIDURI, err := url.Parse(a.URI)
+	if err != nil {
+		return nil, err
+	}
+	idProp := streams.NewJSONLDIdProperty()
+	idProp.SetIRI(profileIDURI)
+	accountable.SetJSONLDId(idProp)
+
+	// preferredUsername
+	// Used for Webfinger lookup. Must be unique on the domain, and must correspond to a Webfinger acct: URI.
+	preferredUsernameProp := streams.NewActivityStreamsPreferredUsernameProperty()
+	preferredUsernameProp.SetXMLSchemaString(a.Username)
+	accountable.SetActivityStreamsPreferredUsername(preferredUsernameProp)
+
+	// publicKey
+	// Required for signatures.
+	publicKeyProp := streams.NewW3IDSecurityV1PublicKeyProperty()
+
+	// create the public key
+	publicKey := streams.NewW3IDSecurityV1PublicKey()
+
+	// set ID for the public key
+	publicKeyIDProp := streams.NewJSONLDIdProperty()
+	publicKeyURI, err := url.Parse(a.PublicKeyURI)
+	if err != nil {
+		return nil, err
+	}
+	publicKeyIDProp.SetIRI(publicKeyURI)
+	publicKey.SetJSONLDId(publicKeyIDProp)
+
+	// set owner for the public key
+	publicKeyOwnerProp := streams.NewW3IDSecurityV1OwnerProperty()
+	publicKeyOwnerProp.SetIRI(profileIDURI)
+	publicKey.SetW3IDSecurityV1Owner(publicKeyOwnerProp)
+
+	// set the pem key itself
+	encodedPublicKey, err := x509.MarshalPKIXPublicKey(a.PublicKey)
+	if err != nil {
+		return nil, err
+	}
+	publicKeyBytes := pem.EncodeToMemory(&pem.Block{
+		Type:  "PUBLIC KEY",
+		Bytes: encodedPublicKey,
+	})
+	publicKeyPEMProp := streams.NewW3IDSecurityV1PublicKeyPemProperty()
+	publicKeyPEMProp.Set(string(publicKeyBytes))
+	publicKey.SetW3IDSecurityV1PublicKeyPem(publicKeyPEMProp)
+
+	// append the public key to the public key property
+	publicKeyProp.AppendW3IDSecurityV1PublicKey(publicKey)
+
+	// set the public key property on the Person
+	accountable.SetW3IDSecurityV1PublicKey(publicKeyProp)
+
+	return accountable, nil
+}
+
+// StatusToAS converts a gts model status into an ActivityStreams Statusable implementation, suitable for federation
+func (c *Converter) StatusToAS(ctx context.Context, s *gtsmodel.Status) (ap.Statusable, error) {
+	// Ensure the status model is fully populated.
+	// The status and poll models are REQUIRED so nothing to do if this fails.
+	if err := c.state.DB.PopulateStatus(ctx, s); err != nil {
+		return nil, gtserror.Newf("error populating status: %w", err)
+	}
+
+	// TODO: in future, allow longer
+	// posts to be federated as Articles.
+	var statusable ap.Statusable
+	if s.Poll != nil {
+		// If status has poll available, we convert
+		// it as an AS Question (similar to a Note).
+		poll := streams.NewActivityStreamsQuestion()
+
+		// Add required status poll data to AS Question.
+		if err := c.addPollToAS(s.Poll, poll); err != nil {
+			return nil, gtserror.Newf("error converting poll: %w", err)
+		}
+
+		// Set poll as status.
+		statusable = poll
+	} else {
+		// Else we converter it as an AS Note.
+		statusable = streams.NewActivityStreamsNote()
+	}
+
+	// `id` property.
+	if err := ap.SetJSONLDIdStr(statusable, s.URI); err != nil {
+		return nil, gtserror.Newf("error setting id: %w", err)
+	}
+
+	// `summary` property.
+	if s.ContentWarning != "" {
+		ap.AppendSummary(statusable, s.ContentWarning)
+	}
+
+	// `inReplyTo` property.
+	if s.InReplyToURI != "" {
+		rURI, err := url.Parse(s.InReplyToURI)
+		if err != nil {
+			return nil, gtserror.Newf("error parsing inReplyTo: %w", err)
+		}
+		ap.AppendInReplyTo(statusable, rURI)
+	}
+
+	// `published` and `updatedAt` properties.
+	ap.SetPublished(statusable, s.CreatedAt)
+	if at := s.EditedAt; !at.IsZero() {
+		ap.SetUpdated(statusable, at)
+	}
+
+	// Web-accessible `url` property.
+	if s.URL != "" {
+		sURL, err := url.Parse(s.URL)
+		if err != nil {
+			return nil, gtserror.Newf("error parsing url: %w", err)
+		}
+		ap.AppendURL(statusable, sURL)
+	}
+
+	// `attributedTo` property.
+	acctURI, err := url.Parse(s.Account.URI)
+	if err != nil {
+		return nil, gtserror.Newf("error parsing account uri: %w", err)
+	}
+	ap.AppendAttributedTo(statusable, acctURI)
+
+	// Start building out `tag` property.
+	tagProp := streams.NewActivityStreamsTagProperty()
+
+	// `tag`: mentions
+	for _, m := range s.Mentions {
+		asMention, err := c.MentionToAS(ctx, m)
+		if err != nil {
+			return nil, gtserror.Newf("error converting mention to AS mention: %w", err)
+		}
+		tagProp.AppendActivityStreamsMention(asMention)
+	}
+
+	// `tag`: emojis
+	for _, e := range s.Emojis {
+		asEmoji, err := c.EmojiToAS(ctx, e)
+		if err != nil {
+			return nil, gtserror.Newf("error converting emoji to AS emoji: %w", err)
+		}
+		tagProp.AppendTootEmoji(asEmoji)
+	}
+
+	// `tag`: hashtags
+	for _, t := range s.Tags {
+		asHashtag, err := c.TagToAS(ctx, t)
+		if err != nil {
+			return nil, gtserror.Newf("error converting tag to AS tag: %w", err)
+		}
+		tagProp.AppendTootHashtag(asHashtag)
+	}
+
+	// Append built `tag` property
+	if tagProp.Len() != 0 {
+		statusable.SetActivityStreamsTag(tagProp)
+	}
+
+	// `to` and `cc` properties
+	// depend on visibility of post.
+	if s.Visibility == gtsmodel.VisibilityDirect {
+		// If DIRECT visibility, then only mentioned
+		// users should be added to TO, nothing in CC.
+		for _, m := range s.Mentions {
+			iri, err := url.Parse(m.TargetAccount.URI)
+			if err != nil {
+				return nil, gtserror.Newf("error parsing mention target: %w", err)
+			}
+			ap.AppendTo(statusable, iri)
+		}
+
+	} else {
+		// For all other visibilities
+		// we need the followers URI.
+		followersURI, err := url.Parse(s.Account.FollowersURI)
+		if err != nil {
+			return nil, gtserror.Newf("error parsing followers url: %w", err)
+		}
+
+		switch s.Visibility {
+		// If FOLLOWERS ONLY visibility, then
+		// we want to add followers to TO.
+		case gtsmodel.VisibilityFollowersOnly:
+			ap.AppendTo(statusable, followersURI)
+
+		// If UNLOCKED visibility, then
+		// we want to add followers to TO,
+		// with public in CC.
+		case gtsmodel.VisibilityUnlocked:
+			ap.AppendTo(statusable, followersURI)
+			ap.AppendCc(statusable, ap.PublicIRI())
+
+		// If PUBLIC visibility, then
+		// we want to add public to TO,
+		// with followers in CC.
+		case gtsmodel.VisibilityPublic:
+			ap.AppendTo(statusable, ap.PublicIRI())
+			ap.AppendCc(statusable, followersURI)
+		}
+
+		// In all non-direct cases,
+		// mentioned accounts go in Cc.
+		for _, m := range s.Mentions {
+			iri, err := url.Parse(m.TargetAccount.URI)
+			if err != nil {
+				return nil, gtserror.Newf("error parsing uri %s: %w", m.TargetAccount.URI, err)
+			}
+			ap.AppendCc(statusable, iri)
+		}
+	}
+
+	// `content` and `contentMap` properties.
+	if s.Content != "" {
+		ap.AppendContent(statusable, s.Content)
+		if s.Language != "" {
+			ap.AppendContentMap(
+				statusable,
+				map[string]string{
+					s.Language: s.Content,
+				},
+			)
+		}
+	}
+
+	// `attachment` property.
+	if err := c.attachMedia(ctx, s, statusable); err != nil {
+		return nil, gtserror.Newf("error attaching media: %w", err)
+	}
+
+	// `replies` collection property.
+	// Todo: add `likes` and `shares` properties.
+	replies, err := c.StatusToASRepliesCollection(ctx, s, false)
+	if err != nil {
+		return nil, gtserror.Newf("error creating repliesCollection: %w", err)
+	}
+	ap.SetReplies(statusable, replies)
+
+	// `sensitive` property.
+	if sensitive := s.Flags.Sensitive(); sensitive {
+		ap.AppendSensitive(statusable, sensitive)
+	}
+
+	// `interactionPolicy` property.
+	if wip, ok := statusable.(ap.WithInteractionPolicy); ok {
+		var p *gtsmodel.InteractionPolicy
+		if s.InteractionPolicy != nil {
+			// Use InteractionPolicy
+			// set on the status.
+			p = s.InteractionPolicy
+		} else {
+			// Fall back to default policy
+			// for the status's visibility.
+			p = gtsmodel.DefaultInteractionPolicyFor(s.Visibility)
+		}
+		policy, err := c.InteractionPolicyToASInteractionPolicy(ctx, p, s)
+		if err != nil {
+			return nil, gtserror.Newf("error creating interactionPolicy: %w", err)
+		}
+
+		// Set interaction policy.
+		policyProp := streams.NewGoToSocialInteractionPolicyProperty()
+		policyProp.AppendGoToSocialInteractionPolicy(policy)
+		wip.SetGoToSocialInteractionPolicy(policyProp)
+	}
+
+	// `approvedBy` and/or `replyAuthorization` property.
+	if s.ApprovedByURI != "" {
+		err := c.appendASInteractionAuthorization(
+			ctx,
+			s.ApprovedByURI,
+			statusable,
+		)
+
+		if err != nil {
+			return nil, gtserror.Newf("error setting reply authorization field(s): %w", err)
+		}
+	}
+
+	return statusable, nil
+}
+
+func (c *Converter) addPollToAS(poll *gtsmodel.Poll, dst ap.Pollable) error {
+	var optionsProp interface {
+		// the minimum interface for appending AS Notes
+		// to an AS type options property of some kind.
+		AppendActivityStreamsNote(vocab.ActivityStreamsNote)
+	}
+
+	if len(poll.Options) != len(poll.Votes) {
+		return gtserror.Newf("invalid poll %s", poll.ID)
+	}
+
+	if !*poll.HideCounts {
+		// Set total no. voting accounts.
+		ap.SetVotersCount(dst, poll.Voters)
+	}
+
+	if *poll.Multiple {
+		// Create new multiple-choice (AnyOf) property for poll.
+		anyOfProp := streams.NewActivityStreamsAnyOfProperty()
+		dst.SetActivityStreamsAnyOf(anyOfProp)
+		optionsProp = anyOfProp
+	} else {
+		// Create new single-choice (OneOf) property for poll.
+		oneOfProp := streams.NewActivityStreamsOneOfProperty()
+		dst.SetActivityStreamsOneOf(oneOfProp)
+		optionsProp = oneOfProp
+	}
+
+	for i, name := range poll.Options {
+		// Create new Note object to represent option.
+		note := streams.NewActivityStreamsNote()
+
+		// Create new name property and set the option name.
+		nameProp := streams.NewActivityStreamsNameProperty()
+		nameProp.AppendXMLSchemaString(name)
+		note.SetActivityStreamsName(nameProp)
+
+		if !*poll.HideCounts {
+			// Create new total items property to hold the vote count.
+			totalItemsProp := streams.NewActivityStreamsTotalItemsProperty()
+			totalItemsProp.Set(poll.Votes[i])
+
+			// Create new replies property with collection to encompass count.
+			repliesProp := streams.NewActivityStreamsRepliesProperty()
+			collection := streams.NewActivityStreamsCollection()
+			collection.SetActivityStreamsTotalItems(totalItemsProp)
+			repliesProp.SetActivityStreamsCollection(collection)
+
+			// Attach the replies to Note object.
+			note.SetActivityStreamsReplies(repliesProp)
+		}
+
+		// Append the note to options property.
+		optionsProp.AppendActivityStreamsNote(note)
+	}
+
+	if !poll.ExpiresAt.IsZero() {
+		// Set poll endTime property.
+		ap.SetEndTime(dst, poll.ExpiresAt)
+	}
+
+	if !poll.ClosedAt.IsZero() {
+		// Poll is closed, set closed property.
+		ap.AppendClosed(dst, poll.ClosedAt)
+	}
+
+	return nil
+}
+
+// FollowToASFollow converts a gts model Follow into an activity streams Follow, suitable for federation
+func (c *Converter) FollowToAS(ctx context.Context, f *gtsmodel.Follow) (vocab.ActivityStreamsFollow, error) {
+	if err := c.state.DB.PopulateFollow(ctx, f); err != nil {
+		return nil, gtserror.Newf("error populating follow: %w", err)
+	}
+
+	// Follow origin account (who's doing the follow).
+	actorURI, err := url.Parse(f.Account.URI)
+	if err != nil {
+		return nil, gtserror.Newf("error parsing actor uri: %w", err)
+	}
+
+	// Follow object (who or what is being followed).
+	//
+	// If this is a follow of a relay actor it's
+	// possible that the AP Public URI is the object
+	// of the Follow (Mastodon and *key do this).
+	var objectURI *url.URL
+	if f.Flags.UsePublicURI() {
+		objectURI = ap.PublicIRI()
+	} else {
+		objectURI, err = url.Parse(f.TargetAccount.URI)
+		if err != nil {
+			return nil, gtserror.Newf("error parsing account uri: %w", err)
+		}
+	}
+
+	// Instantiate Follow.
+	follow := streams.NewActivityStreamsFollow()
+
+	// Set the Follow actor.
+	ap.AppendActorIRIs(follow, actorURI)
+
+	// Set the Follow ID/URI.
+	if err := ap.SetJSONLDIdStr(follow, f.URI); err != nil {
+		return nil, gtserror.Newf("%w", err)
+	}
+
+	// Set the Follow object.
+	ap.AppendObjectIRIs(follow, objectURI)
+
+	// Set the Follow To property.
+	ap.AppendTo(follow, objectURI)
+
+	return follow, nil
+}
+
+// MentionToAS converts a gts model mention into an activity streams Mention, suitable for federation
+func (c *Converter) MentionToAS(ctx context.Context, m *gtsmodel.Mention) (vocab.ActivityStreamsMention, error) {
+	if m.TargetAccount == nil {
+		a, err := c.state.DB.GetAccountByID(ctx, m.TargetAccountID)
+		if err != nil {
+			return nil, fmt.Errorf("MentionToAS: error getting target account from db: %s", err)
+		}
+		m.TargetAccount = a
+	}
+
+	// create the mention
+	mention := streams.NewActivityStreamsMention()
+
+	// href -- this should be the URI of the mentioned user
+	hrefProp := streams.NewActivityStreamsHrefProperty()
+	hrefURI, err := url.Parse(m.TargetAccount.URI)
+	if err != nil {
+		return nil, fmt.Errorf("MentionToAS: error parsing uri %s: %s", m.TargetAccount.URI, err)
+	}
+	hrefProp.SetIRI(hrefURI)
+	mention.SetActivityStreamsHref(hrefProp)
+
+	// name -- this should be the namestring of the mentioned user, something like @whatever@example.org
+	var domain string
+	if m.TargetAccount.Domain == "" {
+		accountDomain := config.GetAccountDomain()
+		if accountDomain == "" {
+			accountDomain = config.GetHost()
+		}
+		domain = accountDomain
+	} else {
+		domain = m.TargetAccount.Domain
+	}
+	username := m.TargetAccount.Username
+	nameString := "@" + username + "@" + domain
+	nameProp := streams.NewActivityStreamsNameProperty()
+	nameProp.AppendXMLSchemaString(nameString)
+	mention.SetActivityStreamsName(nameProp)
+
+	return mention, nil
+}
+
+// TagToAS converts a gts model tag into a toot Hashtag, suitable for federation.
+func (c *Converter) TagToAS(ctx context.Context, t *gtsmodel.Tag) (vocab.TootHashtag, error) {
+	// This is probably already lowercase,
+	// but let's err on the safe side.
+	nameLower := strings.ToLower(t.Name)
+	tagURLString := uris.URIForTag(nameLower)
+
+	// Create the tag.
+	tag := streams.NewTootHashtag()
+
+	// `href` should be the URL of the tag.
+	hrefProp := streams.NewActivityStreamsHrefProperty()
+	tagURL, err := url.Parse(tagURLString)
+	if err != nil {
+		return nil, gtserror.Newf("error parsing url %s: %w", tagURLString, err)
+	}
+	hrefProp.SetIRI(tagURL)
+	tag.SetActivityStreamsHref(hrefProp)
+
+	// `name` should be the name of the tag with the # prefix.
+	nameProp := streams.NewActivityStreamsNameProperty()
+	nameProp.AppendXMLSchemaString("#" + nameLower)
+	tag.SetActivityStreamsName(nameProp)
+
+	return tag, nil
+}
+
+// EmojiToAS converts a gts emoji into a mastodon ns Emoji, suitable for federation.
+// we're making something like this:
+//
+//	{
+//		"id": "https://example.com/emoji/123",
+//		"type": "Emoji",
+//		"name": ":kappa:",
+//		"icon": {
+//			"type": "Image",
+//			"mediaType": "image/png",
+//			"url": "https://example.com/files/kappa.png"
+//		}
+//	}
+func (c *Converter) EmojiToAS(ctx context.Context, e *gtsmodel.Emoji) (vocab.TootEmoji, error) {
+	// create the emoji
+	emoji := streams.NewTootEmoji()
+
+	// set the ID property to the blocks's URI
+	idProp := streams.NewJSONLDIdProperty()
+	idIRI, err := url.Parse(e.URI)
+	if err != nil {
+		return nil, fmt.Errorf("EmojiToAS: error parsing uri %s: %s", e.URI, err)
+	}
+	idProp.Set(idIRI)
+	emoji.SetJSONLDId(idProp)
+
+	nameProp := streams.NewActivityStreamsNameProperty()
+	nameString := ":" + e.Shortcode + ":"
+	nameProp.AppendXMLSchemaString(nameString)
+	emoji.SetActivityStreamsName(nameProp)
+
+	iconProperty := streams.NewActivityStreamsIconProperty()
+	iconImage := streams.NewActivityStreamsImage()
+
+	mediaType := streams.NewActivityStreamsMediaTypeProperty()
+	mediaType.Set(e.ImageContentType)
+	iconImage.SetActivityStreamsMediaType(mediaType)
+
+	emojiURLProperty := streams.NewActivityStreamsUrlProperty()
+	emojiURL, err := url.Parse(e.ImageURL)
+	if err != nil {
+		return nil, fmt.Errorf("EmojiToAS: error parsing url %s: %s", e.ImageURL, err)
+	}
+	emojiURLProperty.AppendIRI(emojiURL)
+	iconImage.SetActivityStreamsUrl(emojiURLProperty)
+
+	iconProperty.AppendActivityStreamsImage(iconImage)
+	emoji.SetActivityStreamsIcon(iconProperty)
+
+	updatedProp := streams.NewActivityStreamsUpdatedProperty()
+	updatedProp.Set(e.UpdatedAt)
+	emoji.SetActivityStreamsUpdated(updatedProp)
+
+	return emoji, nil
+}
+
+// attachMedia converts the attachments on the given status
+// into MediaAttachmentables, and appends them to the given Statusable.
+func (c *Converter) attachMedia(
+	ctx context.Context,
+	s *gtsmodel.Status,
+	statusable ap.Statusable,
+) error {
+
+	// Return early if no attachments.
+	aIDsLen := len(s.AttachmentIDs)
+	asLen := len(s.Attachments)
+	if aIDsLen == 0 || asLen == 0 {
+		return nil
+	}
+
+	// Ensure status attachments populated.
+	if aIDsLen != asLen {
+		var err error
+		s.Attachments, err = c.state.DB.GetAttachmentsByIDs(ctx, s.AttachmentIDs)
+		if err != nil && !errors.Is(err, db.ErrNoEntries) {
+			return gtserror.Newf("db error getting attachments: %w", err)
+		}
+	}
+
+	// Prepare attachment property.
+	attachmentProp := streams.NewActivityStreamsAttachmentProperty()
+	defer statusable.SetActivityStreamsAttachment(attachmentProp)
+
+	for _, a := range s.Attachments {
+
+		// Use appropriate vocab.Type and
+		// append function for this attachment.
+		var (
+			attachmentable ap.MediaAttachmentable
+			append         func()
+		)
+		switch a.Type {
+
+		// png, gif, webp, jpeg, etc.
+		case gtsmodel.FileTypeImage:
+			t := streams.NewActivityStreamsImage()
+			attachmentable = t
+			append = func() { attachmentProp.AppendActivityStreamsImage(t) }
+
+		// mp4, m4a, wmv, webm, etc.
+		case gtsmodel.FileTypeVideo, gtsmodel.FileTypeGifv:
+			t := streams.NewActivityStreamsVideo()
+			attachmentable = t
+			append = func() { attachmentProp.AppendActivityStreamsVideo(t) }
+
+		// mp3, flac, ogg, wma, etc.
+		case gtsmodel.FileTypeAudio:
+			t := streams.NewActivityStreamsAudio()
+			attachmentable = t
+			append = func() { attachmentProp.AppendActivityStreamsAudio(t) }
+
+		// Not sure, fall back to Document.
+		default:
+			t := streams.NewActivityStreamsDocument()
+			attachmentable = t
+			append = func() { attachmentProp.AppendActivityStreamsDocument(t) }
+		}
+
+		// `mediaType` ie., mime content type.
+		ap.SetMediaType(attachmentable, a.File.ContentType)
+
+		// URL of the media file.
+		imageURL, err := url.Parse(a.URL)
+		if err != nil {
+			return gtserror.Newf("error parsing attachment url: %w", err)
+		}
+		ap.AppendURL(attachmentable, imageURL)
+
+		// `name` ie., media description / alt text
+		//
+		// TODO: Change this to `summary` when there's
+		// wider support for this across fedi. See:
+		// https://codeberg.org/superseriousbusiness/gotosocial/issues/4524
+		ap.AppendName(attachmentable, a.Description)
+
+		// `blurhash`
+		ap.SetBlurhash(attachmentable, a.Blurhash)
+
+		// Set `focalPoint` only if necessary.
+		if a.FileMeta.Focus.X != 0 && a.FileMeta.Focus.Y != 0 {
+			if withFocalPoint, ok := attachmentable.(ap.WithFocalPoint); ok {
+				focalPointProp := streams.NewTootFocalPointProperty()
+				focalPointProp.AppendXMLSchemaFloat(float64(a.FileMeta.Focus.X))
+				focalPointProp.AppendXMLSchemaFloat(float64(a.FileMeta.Focus.Y))
+				withFocalPoint.SetTootFocalPoint(focalPointProp)
+			}
+		}
+
+		// Done, append
+		// to Statusable.
+		append()
+	}
+
+	statusable.SetActivityStreamsAttachment(attachmentProp)
+	return nil
+}
+
+// FaveToAS converts a gts model status fave into an activityStreams LIKE, suitable for federation.
+// We want to end up with something like this:
+//
+//	{
+//	  "@context": "https://www.w3.org/ns/activitystreams",
+//	  "actor": "https://ondergrond.org/users/dumpsterqueer",
+//	  "id": "https://ondergrond.org/users/dumpsterqueer#likes/44584",
+//	  "object": "https://testingtesting123.xyz/users/gotosocial_test_account/statuses/771aea80-a33d-4d6d-8dfd-57d4d2bfcbd4",
+//	  "type": "Like"
+//	}
+func (c *Converter) FaveToAS(ctx context.Context, f *gtsmodel.StatusFave) (vocab.ActivityStreamsLike, error) {
+	// Ensure the status fave model is fully populated.
+	if err := c.state.DB.PopulateStatusFave(ctx, f); err != nil {
+		return nil, gtserror.Newf("error populating status fave: %w", err)
+	}
+
+	// Start building the Like.
+	like := streams.NewActivityStreamsLike()
+
+	// `id` property.
+	if err := ap.SetJSONLDIdStr(like, f.URI); err != nil {
+		return nil, gtserror.Newf("error setting id: %w", err)
+	}
+
+	// `actor` property is the faving account URI.
+	actorIRI, err := url.Parse(f.Account.URI)
+	if err != nil {
+		return nil, gtserror.Newf("error parsing actor uri: %w", err)
+	}
+	ap.AppendActorIRIs(like, actorIRI)
+
+	// `object` property is the target status URI.
+	targetStatusIRI, err := url.Parse(f.Status.URI)
+	if err != nil {
+		return nil, gtserror.Newf("error parsing status uri: %w", err)
+	}
+	ap.AppendObjectIRIs(like, targetStatusIRI)
+
+	// `to` is the owner of the target status.
+	toIRI, err := url.Parse(f.TargetAccount.URI)
+	if err != nil {
+		return nil, gtserror.Newf("error parsing account uri: %w", err)
+	}
+	ap.AppendTo(like, toIRI)
+
+	// `approvedBy` and/or `likeAuthorization` property.
+	if f.ApprovedByURI != "" {
+		err := c.appendASInteractionAuthorization(
+			ctx,
+			f.ApprovedByURI,
+			like,
+		)
+		if err != nil {
+			return nil, gtserror.Newf("error setting like authorization field(s): %w", err)
+		}
+	}
+
+	return like, nil
+}
+
+// BoostToAS converts a *gtsmodel.Status boost wrapper into
+// an ActivityStreams Announce activity, suitable for federation.
+//
+// Result will look something like:
+//
+//	{
+//	  "@context": "https://www.w3.org/ns/activitystreams",
+//	  "actor": "http://localhost:8080/users/the_mighty_zork",
+//	  "cc": "http://localhost:8080/users/the_mighty_zork",
+//	  "id": "http://localhost:8080/users/the_mighty_zork/statuses/01G74JJ1KS331G2JXHRMZCE0ER",
+//	  "object": "http://localhost:8080/users/the_mighty_zork/statuses/01FCTA44PW9H1TB328S9AQXKDS",
+//	  "published": "2022-06-09T13:12:00Z",
+//	  "to": "http://localhost:8080/users/the_mighty_zork/followers",
+//	  "type": "Announce"
+//	}
+func (c *Converter) BoostToAS(ctx context.Context, bw *gtsmodel.Status) (vocab.ActivityStreamsAnnounce, error) {
+	// Ensure the status model is fully populated.
+	if err := c.state.DB.PopulateStatus(ctx, bw); err != nil {
+		return nil, gtserror.Newf("error populating boost wrapper status: %w", err)
+	}
+
+	// Start building the Announce.
+	announce := streams.NewActivityStreamsAnnounce()
+
+	// `id` property.
+	if err := ap.SetJSONLDIdStr(announce, bw.URI); err != nil {
+		return nil, gtserror.Newf("error setting id: %w", err)
+	}
+
+	// `actor` property.
+	actorURI, err := url.Parse(bw.AccountURI)
+	if err != nil {
+		return nil, fmt.Errorf("error parsing actor uri: %s", err)
+	}
+	ap.AppendActorIRIs(announce, actorURI)
+
+	// `object` property is the target status URI.
+	boostTargetURI, err := url.Parse(bw.BoostOf.URI)
+	if err != nil {
+		return nil, fmt.Errorf("error parsing target status uri: %s", err)
+	}
+	ap.AppendObjectIRIs(announce, boostTargetURI)
+
+	// `published` property is the time of the boost.
+	ap.SetPublished(announce, bw.CreatedAt)
+
+	// `to` property.
+	followersURI, err := url.Parse(bw.Account.FollowersURI)
+	if err != nil {
+		return nil, fmt.Errorf("error parsing followers URI: %s", err)
+	}
+	ap.AppendTo(announce, followersURI)
+
+	// `cc` property.
+	boostedAccountURI, err := url.Parse(bw.BoostOfAccount.URI)
+	if err != nil {
+		return nil, fmt.Errorf("error parsing target account URI: %s", err)
+	}
+	ap.AppendCc(announce, boostedAccountURI)
+
+	// `cc` should include public if
+	// this is a public or unlocked boost.
+	if bw.BoostOf.ToOrCcPublic() {
+		ap.AppendCc(announce, ap.PublicIRI())
+	}
+
+	// `approvedBy` and/or `announceAuthorization` property.
+	if bw.ApprovedByURI != "" {
+		err := c.appendASInteractionAuthorization(
+			ctx,
+			bw.ApprovedByURI,
+			announce,
+		)
+		if err != nil {
+			return nil, gtserror.Newf("error setting announce authorization field(s): %w", err)
+		}
+	}
+
+	return announce, nil
+}
+
+// BlockToAS converts a gts model block into an activityStreams BLOCK, suitable for federation.
+// we want to end up with something like this:
+//
+//	{
+//		"@context": "https://www.w3.org/ns/activitystreams",
+//		"actor": "https://example.org/users/some_user",
+//		"id":"https://example.org/users/some_user/blocks/SOME_ULID_OF_A_BLOCK",
+//		"object":"https://some_other.instance/users/some_other_user",
+//		"type":"Block"
+//	}
+func (c *Converter) BlockToAS(ctx context.Context, b *gtsmodel.Block) (vocab.ActivityStreamsBlock, error) {
+	if b.Account == nil {
+		a, err := c.state.DB.GetAccountByID(ctx, b.AccountID)
+		if err != nil {
+			return nil, fmt.Errorf("BlockToAS: error getting block owner account from database: %s", err)
+		}
+		b.Account = a
+	}
+
+	if b.TargetAccount == nil {
+		a, err := c.state.DB.GetAccountByID(ctx, b.TargetAccountID)
+		if err != nil {
+			return nil, fmt.Errorf("BlockToAS: error getting block target account from database: %s", err)
+		}
+		b.TargetAccount = a
+	}
+
+	// create the block
+	block := streams.NewActivityStreamsBlock()
+
+	// set the actor property to the block-ing account's URI
+	actorProp := streams.NewActivityStreamsActorProperty()
+	actorIRI, err := url.Parse(b.Account.URI)
+	if err != nil {
+		return nil, fmt.Errorf("BlockToAS: error parsing uri %s: %s", b.Account.URI, err)
+	}
+	actorProp.AppendIRI(actorIRI)
+	block.SetActivityStreamsActor(actorProp)
+
+	// set the ID property to the blocks's URI
+	idProp := streams.NewJSONLDIdProperty()
+	idIRI, err := url.Parse(b.URI)
+	if err != nil {
+		return nil, fmt.Errorf("BlockToAS: error parsing uri %s: %s", b.URI, err)
+	}
+	idProp.Set(idIRI)
+	block.SetJSONLDId(idProp)
+
+	// set the object property to the target account's URI
+	objectProp := streams.NewActivityStreamsObjectProperty()
+	targetIRI, err := url.Parse(b.TargetAccount.URI)
+	if err != nil {
+		return nil, fmt.Errorf("BlockToAS: error parsing uri %s: %s", b.TargetAccount.URI, err)
+	}
+	objectProp.AppendIRI(targetIRI)
+	block.SetActivityStreamsObject(objectProp)
+
+	// set the TO property to the target account's IRI
+	toProp := streams.NewActivityStreamsToProperty()
+	toIRI, err := url.Parse(b.TargetAccount.URI)
+	if err != nil {
+		return nil, fmt.Errorf("BlockToAS: error parsing uri %s: %s", b.TargetAccount.URI, err)
+	}
+	toProp.AppendIRI(toIRI)
+	block.SetActivityStreamsTo(toProp)
+
+	return block, nil
+}
+
+// StatusToASRepliesCollection converts a gts model status into an activityStreams REPLIES collection.
+// the goal is to end up with something like this:
+//
+//	{
+//		"@context": "https://www.w3.org/ns/activitystreams",
+//		"id": "https://example.org/users/whatever/statuses/01FCNEXAGAKPEX1J7VJRPJP490/replies",
+//		"type": "Collection",
+//		"first": {
+//		"id": "https://example.org/users/whatever/statuses/01FCNEXAGAKPEX1J7VJRPJP490/replies?page=true",
+//		"type": "CollectionPage",
+//		"next": "https://example.org/users/whatever/statuses/01FCNEXAGAKPEX1J7VJRPJP490/replies?only_other_accounts=true&page=true",
+//		"partOf": "https://example.org/users/whatever/statuses/01FCNEXAGAKPEX1J7VJRPJP490/replies",
+//		"items": []
+//		}
+//	}
+func (c *Converter) StatusToASRepliesCollection(ctx context.Context, status *gtsmodel.Status, onlyOtherAccounts bool) (vocab.ActivityStreamsCollection, error) {
+	collectionID := status.URI + "/replies"
+	collectionIDURI, err := url.Parse(collectionID)
+	if err != nil {
+		return nil, err
+	}
+
+	collection := streams.NewActivityStreamsCollection()
+
+	// collection.id
+	collectionIDProp := streams.NewJSONLDIdProperty()
+	collectionIDProp.SetIRI(collectionIDURI)
+	collection.SetJSONLDId(collectionIDProp)
+
+	// first
+	first := streams.NewActivityStreamsFirstProperty()
+	firstPage := streams.NewActivityStreamsCollectionPage()
+
+	// first.id
+	firstPageIDProp := streams.NewJSONLDIdProperty()
+	firstPageID, err := url.Parse(collectionID + "?page=true")
+	if err != nil {
+		return nil, gtserror.NewErrorInternalError(err)
+	}
+	firstPageIDProp.SetIRI(firstPageID)
+	firstPage.SetJSONLDId(firstPageIDProp)
+
+	// first.next
+	nextProp := streams.NewActivityStreamsNextProperty()
+	nextPropIDStr := collectionID + "?page=true&only_other_accounts=" + strconv.FormatBool(onlyOtherAccounts)
+	nextPropID, err := url.Parse(nextPropIDStr)
+	if err != nil {
+		return nil, gtserror.NewErrorInternalError(err)
+	}
+	nextProp.SetIRI(nextPropID)
+	firstPage.SetActivityStreamsNext(nextProp)
+
+	// first.partOf
+	partOfProp := streams.NewActivityStreamsPartOfProperty()
+	partOfProp.SetIRI(collectionIDURI)
+	firstPage.SetActivityStreamsPartOf(partOfProp)
+
+	first.SetActivityStreamsCollectionPage(firstPage)
+
+	// collection.first
+	collection.SetActivityStreamsFirst(first)
+
+	return collection, nil
+}
+
+// StatusURIsToASRepliesPage returns a collection page with appropriate next/part of pagination.
+// the goal is to end up with something like this:
+//
+//	{
+//		"@context": "https://www.w3.org/ns/activitystreams",
+//		"id": "https://example.org/users/whatever/statuses/01FCNEXAGAKPEX1J7VJRPJP490/replies?only_other_accounts=true&page=true",
+//		"type": "CollectionPage",
+//		"next": "https://example.org/users/whatever/statuses/01FCNEXAGAKPEX1J7VJRPJP490/replies?min_id=106720870266901180&only_other_accounts=true&page=true",
+//		"partOf": "https://example.org/users/whatever/statuses/01FCNEXAGAKPEX1J7VJRPJP490/replies",
+//		"items": [
+//			"https://example.com/users/someone/statuses/106720752853216226",
+//			"https://somewhere.online/users/eeeeeeeeeep/statuses/106720870163727231"
+//		]
+//	}
+func (c *Converter) StatusURIsToASRepliesPage(ctx context.Context, status *gtsmodel.Status, onlyOtherAccounts bool, minID string, replies map[string]*url.URL) (vocab.ActivityStreamsCollectionPage, error) {
+	collectionID := status.URI + "/replies"
+
+	page := streams.NewActivityStreamsCollectionPage()
+
+	// .id
+	pageIDProp := streams.NewJSONLDIdProperty()
+	pageIDString := collectionID + "?page=true&only_other_accounts=" + strconv.FormatBool(onlyOtherAccounts)
+	if minID != "" {
+		pageIDString += "&min_id=" + minID
+	}
+
+	pageID, err := url.Parse(pageIDString)
+	if err != nil {
+		return nil, gtserror.NewErrorInternalError(err)
+	}
+	pageIDProp.SetIRI(pageID)
+	page.SetJSONLDId(pageIDProp)
+
+	// .partOf
+	collectionIDURI, err := url.Parse(collectionID)
+	if err != nil {
+		return nil, err
+	}
+	partOfProp := streams.NewActivityStreamsPartOfProperty()
+	partOfProp.SetIRI(collectionIDURI)
+	page.SetActivityStreamsPartOf(partOfProp)
+
+	// .items
+	items := streams.NewActivityStreamsItemsProperty()
+	var highestID string
+	for k, v := range replies {
+		items.AppendIRI(v)
+		if k > highestID {
+			highestID = k
+		}
+	}
+	page.SetActivityStreamsItems(items)
+
+	// .next
+	nextProp := streams.NewActivityStreamsNextProperty()
+	nextPropIDString := collectionID + "?page=true&only_other_accounts=" + strconv.FormatBool(onlyOtherAccounts)
+	if highestID != "" {
+		nextPropIDString += "&min_id=" + minID
+	}
+
+	nextPropID, err := url.Parse(nextPropIDString)
+	if err != nil {
+		return nil, gtserror.NewErrorInternalError(err)
+	}
+	nextProp.SetIRI(nextPropID)
+	page.SetActivityStreamsNext(nextProp)
+
+	return page, nil
+}
+
+// StatusesToASOutboxPage returns an ordered collection page using the given statuses and parameters as contents.
+//
+// The maxID and minID should be the parameters that were passed to the database to obtain the given statuses.
+// These will be used to create the 'id' field of the collection.
+//
+// OutboxID is used to create the 'partOf' field in the collection.
+//
+// Appropriate 'next' and 'prev' fields will be created based on the highest and lowest IDs present in the statuses slice.
+// the goal is to end up with something like this:
+//
+//	{
+//		"id": "https://example.org/users/whatever/outbox?page=true",
+//		"type": "OrderedCollectionPage",
+//		"next": "https://example.org/users/whatever/outbox?max_id=01FJC1Q0E3SSQR59TD2M1KP4V8&page=true",
+//		"prev": "https://example.org/users/whatever/outbox?min_id=01FJC1Q0E3SSQR59TD2M1KP4V8&page=true",
+//		"partOf": "https://example.org/users/whatever/outbox",
+//		"orderedItems": [
+//			"id": "https://example.org/users/whatever/statuses/01FJC1MKPVX2VMWP2ST93Q90K7/activity",
+//			"type": "Create",
+//			"actor": "https://example.org/users/whatever",
+//			"published": "2021-10-18T20:06:18Z",
+//			"to": [
+//				"https://www.w3.org/ns/activitystreams#Public"
+//			],
+//			"cc": [
+//				"https://example.org/users/whatever/followers"
+//			],
+//			"object": "https://example.org/users/whatever/statuses/01FJC1MKPVX2VMWP2ST93Q90K7"
+//		]
+//	}
+func (c *Converter) StatusesToASOutboxPage(ctx context.Context, outboxID string, maxID string, minID string, statuses []*gtsmodel.Status) (vocab.ActivityStreamsOrderedCollectionPage, error) {
+	page := streams.NewActivityStreamsOrderedCollectionPage()
+
+	// .id
+	pageIDProp := streams.NewJSONLDIdProperty()
+	pageID := outboxID + "?page=true"
+	if minID != "" {
+		pageID += "&min_id=" + minID
+	}
+	if maxID != "" {
+		pageID += "&max_id=" + maxID
+	}
+	pageIDURI, err := url.Parse(pageID)
+	if err != nil {
+		return nil, err
+	}
+	pageIDProp.SetIRI(pageIDURI)
+	page.SetJSONLDId(pageIDProp)
+
+	// .partOf
+	collectionIDURI, err := url.Parse(outboxID)
+	if err != nil {
+		return nil, err
+	}
+	partOfProp := streams.NewActivityStreamsPartOfProperty()
+	partOfProp.SetIRI(collectionIDURI)
+	page.SetActivityStreamsPartOf(partOfProp)
+
+	// .orderedItems
+	itemsProp := streams.NewActivityStreamsOrderedItemsProperty()
+	var highest string
+	var lowest string
+	for _, s := range statuses {
+		note, err := c.StatusToAS(ctx, s)
+		if err != nil {
+			return nil, err
+		}
+
+		activity := WrapStatusableInCreateIRIOnly(note)
+		itemsProp.AppendActivityStreamsCreate(activity)
+
+		if highest == "" || s.ID > highest {
+			highest = s.ID
+		}
+		if lowest == "" || s.ID < lowest {
+			lowest = s.ID
+		}
+	}
+	page.SetActivityStreamsOrderedItems(itemsProp)
+
+	// .next
+	if lowest != "" {
+		nextProp := streams.NewActivityStreamsNextProperty()
+		nextPropIDString := outboxID + "?page=true&max_id=" + lowest
+		nextPropIDURI, err := url.Parse(nextPropIDString)
+		if err != nil {
+			return nil, err
+		}
+		nextProp.SetIRI(nextPropIDURI)
+		page.SetActivityStreamsNext(nextProp)
+	}
+
+	// .prev
+	if highest != "" {
+		prevProp := streams.NewActivityStreamsPrevProperty()
+		prevPropIDString := outboxID + "?page=true&min_id=" + highest
+		prevPropIDURI, err := url.Parse(prevPropIDString)
+		if err != nil {
+			return nil, err
+		}
+		prevProp.SetIRI(prevPropIDURI)
+		page.SetActivityStreamsPrev(prevProp)
+	}
+
+	return page, nil
+}
+
+// StatusesToASFeaturedCollection converts a slice of statuses into an ordered collection
+// of URIs, suitable for serializing and serving via the activitypub API.
+func (c *Converter) StatusesToASFeaturedCollection(ctx context.Context, featuredCollectionID string, statuses []*gtsmodel.Status) (vocab.ActivityStreamsOrderedCollection, error) {
+	collection := streams.NewActivityStreamsOrderedCollection()
+
+	collectionIDProp := streams.NewJSONLDIdProperty()
+	featuredCollectionIDURI, err := url.Parse(featuredCollectionID)
+	if err != nil {
+		return nil, fmt.Errorf("error parsing url %s", featuredCollectionID)
+	}
+	collectionIDProp.SetIRI(featuredCollectionIDURI)
+	collection.SetJSONLDId(collectionIDProp)
+
+	itemsProp := streams.NewActivityStreamsOrderedItemsProperty()
+	for _, s := range statuses {
+		uri, err := url.Parse(s.URI)
+		if err != nil {
+			return nil, fmt.Errorf("error parsing url %s", s.URI)
+		}
+		itemsProp.AppendIRI(uri)
+	}
+	collection.SetActivityStreamsOrderedItems(itemsProp)
+
+	totalItemsProp := streams.NewActivityStreamsTotalItemsProperty()
+	totalItemsProp.Set(len(statuses))
+	collection.SetActivityStreamsTotalItems(totalItemsProp)
+
+	return collection, nil
+}
+
+// ReportToASFlag converts a gts model report into an activitystreams FLAG, suitable for federation.
+func (c *Converter) ReportToASFlag(ctx context.Context, r *gtsmodel.Report) (vocab.ActivityStreamsFlag, error) {
+	flag := streams.NewActivityStreamsFlag()
+
+	flagIDProp := streams.NewJSONLDIdProperty()
+	idURI, err := url.Parse(r.URI)
+	if err != nil {
+		return nil, fmt.Errorf("error parsing url %s: %w", r.URI, err)
+	}
+	flagIDProp.SetIRI(idURI)
+	flag.SetJSONLDId(flagIDProp)
+
+	// for privacy, set the actor as the INSTANCE ACTOR,
+	// not as the actor who created the report
+	instanceAccount, err := c.state.DB.GetInstanceAccount(ctx, "")
+	if err != nil {
+		return nil, fmt.Errorf("error getting instance account: %w", err)
+	}
+	instanceAccountIRI, err := url.Parse(instanceAccount.URI)
+	if err != nil {
+		return nil, fmt.Errorf("error parsing url %s: %w", instanceAccount.URI, err)
+	}
+	flagActorProp := streams.NewActivityStreamsActorProperty()
+	flagActorProp.AppendIRI(instanceAccountIRI)
+	flag.SetActivityStreamsActor(flagActorProp)
+
+	// content should be the comment submitted when the report was created
+	contentProp := streams.NewActivityStreamsContentProperty()
+	contentProp.AppendXMLSchemaString(r.Comment)
+	flag.SetActivityStreamsContent(contentProp)
+
+	// set at least the target account uri as the object of the flag
+	objectProp := streams.NewActivityStreamsObjectProperty()
+	targetAccountURI, err := url.Parse(r.TargetAccount.URI)
+	if err != nil {
+		return nil, fmt.Errorf("error parsing url %s: %w", r.TargetAccount.URI, err)
+	}
+	objectProp.AppendIRI(targetAccountURI)
+	// also set status URIs if they were provided with the report
+	for _, s := range r.Statuses {
+		statusURI, err := url.Parse(s.URI)
+		if err != nil {
+			return nil, fmt.Errorf("error parsing url %s: %w", s.URI, err)
+		}
+		objectProp.AppendIRI(statusURI)
+	}
+	flag.SetActivityStreamsObject(objectProp)
+
+	return flag, nil
+}
+
+// PollVoteToASCreate converts a vote on a poll into a Create
+// activity, suitable for federation, with each choice in the
+// vote appended as a Note to the Create's Object field.
+//
+// TODO: as soon as other AP server implementations support
+// the use of multiple objects in a single create, update this
+// to return just the one create event again.
+func (c *Converter) PollVoteToASCreates(
+	ctx context.Context,
+	vote *gtsmodel.PollVote,
+) ([]vocab.ActivityStreamsCreate, error) {
+	if len(vote.Choices) == 0 {
+		panic("no vote.Choices")
+	}
+
+	// Ensure the vote is fully populated (this fetches author).
+	if err := c.state.DB.PopulatePollVote(ctx, vote); err != nil {
+		return nil, gtserror.Newf("error populating vote from db: %w", err)
+	}
+
+	// Get the vote author.
+	author := vote.Account
+
+	// Get the JSONLD ID IRI for vote author.
+	authorIRI, err := url.Parse(author.URI)
+	if err != nil {
+		return nil, gtserror.Newf("invalid author uri: %w", err)
+	}
+
+	// Get the vote poll.
+	poll := vote.Poll
+
+	// Ensure the poll is fully populated with status.
+	if err := c.state.DB.PopulatePoll(ctx, poll); err != nil {
+		return nil, gtserror.Newf("error populating poll from db: %w", err)
+	}
+
+	// Get the JSONLD ID IRI for poll's source status.
+	statusIRI, err := url.Parse(poll.Status.URI)
+	if err != nil {
+		return nil, gtserror.Newf("invalid status uri: %w", err)
+	}
+
+	// Get the JSONLD ID IRI for poll's author account.
+	pollAuthorIRI, err := url.Parse(poll.Status.AccountURI)
+	if err != nil {
+		return nil, gtserror.Newf("invalid account uri: %w", err)
+	}
+
+	// Parse each choice to a Note and add it to the list of Creates.
+	creates := make([]vocab.ActivityStreamsCreate, len(vote.Choices))
+	for i, choice := range vote.Choices {
+
+		// Allocate Create activity and address 'To' poll author.
+		create := streams.NewActivityStreamsCreate()
+		ap.AppendTo(create, pollAuthorIRI)
+
+		// Create ID formatted as: {$voterIRI}/activity#vote{$index}/{$statusIRI}.
+		createID := author.URI + "/activity#vote" + strconv.Itoa(i) + "/" + poll.Status.URI
+		ap.MustSet(ap.SetJSONLDIdStr, ap.WithJSONLDId(create), createID)
+
+		// Set Create actor appropriately.
+		ap.AppendActorIRIs(create, authorIRI)
+
+		// Set publish time for activity.
+		ap.SetPublished(create, vote.CreatedAt)
+
+		// Allocate new note to hold the vote.
+		note := streams.NewActivityStreamsNote()
+
+		// For AP IRI generate from author URI + poll ID + vote choice.
+		id := author.URI + "#" + poll.ID + "/votes/" + strconv.Itoa(choice)
+		ap.MustSet(ap.SetJSONLDIdStr, ap.WithJSONLDId(note), id)
+
+		// Attach new name property to note with vote choice.
+		nameProp := streams.NewActivityStreamsNameProperty()
+		nameProp.AppendXMLSchemaString(poll.Options[choice])
+		note.SetActivityStreamsName(nameProp)
+
+		// Set 'to', 'attribTo', 'inReplyTo' fields.
+		ap.AppendAttributedTo(note, authorIRI)
+		ap.AppendInReplyTo(note, statusIRI)
+		ap.AppendTo(note, pollAuthorIRI)
+
+		// Append this note to the Create Object.
+		appendStatusableToActivity(create, note, false)
+
+		// Set create in slice.
+		creates[i] = create
+	}
+
+	return creates, nil
+}
+
+// populateValuesForProp appends the given PolicyValues
+// to the given property, for the given status.
+func populateValuesForProp[T ap.WithIRI](
+	prop ap.Property[T],
+	status *gtsmodel.Status,
+	urns gtsmodel.PolicyValues,
+) error {
+	iriStrs := make([]string, 0)
+
+	for _, urn := range urns {
+		switch urn {
+
+		case gtsmodel.PolicyValueAuthor:
+			iriStrs = append(iriStrs, status.Account.URI)
+
+		case gtsmodel.PolicyValueMentioned:
+			for _, m := range status.Mentions {
+				iriStrs = append(iriStrs, m.TargetAccount.URI)
+			}
+
+		case gtsmodel.PolicyValueFollowing:
+			iriStrs = append(iriStrs, status.Account.FollowingURI)
+
+		case gtsmodel.PolicyValueFollowers:
+			iriStrs = append(iriStrs, status.Account.FollowersURI)
+
+		case gtsmodel.PolicyValuePublic:
+			iriStrs = append(iriStrs, pub.PublicActivityPubIRI)
+
+		default:
+			iriStrs = append(iriStrs, string(urn))
+		}
+	}
+
+	// Deduplicate the iri strings to
+	// make sure we're not parsing + adding
+	// the same string multiple times.
+	iriStrs = xslices.Deduplicate(iriStrs)
+
+	// Append them to the property.
+	for _, iriStr := range iriStrs {
+		iri, err := url.Parse(iriStr)
+		if err != nil {
+			return err
+		}
+
+		prop.AppendIRI(iri)
+	}
+
+	return nil
+}
+
+// InteractionPolicyToASInteractionPolicy returns a
+// GoToSocial interaction policy suitable for federation.
+func (c *Converter) InteractionPolicyToASInteractionPolicy(
+	ctx context.Context,
+	interactionPolicy *gtsmodel.InteractionPolicy,
+	status *gtsmodel.Status,
+) (vocab.GoToSocialInteractionPolicy, error) {
+	policy := streams.NewGoToSocialInteractionPolicy()
+
+	/*
+		Implementation note for the below:
+		While it's possible for remote instances to set
+		sub-policies like canLike, canReply, etc to null
+		values, or omit them entirely, GtS always falls
+		back to default non-nil sub-policies when storing
+		policies created for local statuses. Therefore,
+		since we only ever serialize our *own* statuses
+		to AS format using this function, it's safe to
+		assume that the values will always be set, rather
+		than checking for nil ptrs.
+	*/
+
+	/*
+		CAN LIKE
+	*/
+
+	// Build canLike
+	canLike := streams.NewGoToSocialCanLike()
+
+	// Build canLike.automaticApproval
+	canLikeAutomaticApprovalProp := streams.NewGoToSocialAutomaticApprovalProperty()
+	if err := populateValuesForProp(
+		canLikeAutomaticApprovalProp,
+		status,
+		interactionPolicy.CanLike.AutomaticApproval,
+	); err != nil {
+		return nil, gtserror.Newf("error setting canLike.automaticApproval: %w", err)
+	}
+
+	// Set canLike.automaticApproval
+	canLike.SetGoToSocialAutomaticApproval(canLikeAutomaticApprovalProp)
+
+	// Only bother building manualApproval if it has entries.
+	// This avoids serializing empty array for no good reason.
+	if len(interactionPolicy.CanLike.ManualApproval) != 0 {
+		canLikeManualApprovalProp := streams.NewGoToSocialManualApprovalProperty()
+		if err := populateValuesForProp(
+			canLikeManualApprovalProp,
+			status,
+			interactionPolicy.CanLike.ManualApproval,
+		); err != nil {
+			return nil, gtserror.Newf("error setting canLike.manualApproval: %w", err)
+		}
+
+		// Set canLike.manualApproval.
+		canLike.SetGoToSocialManualApproval(canLikeManualApprovalProp)
+	}
+
+	// Set canLike on the policy.
+	canLikeProp := streams.NewGoToSocialCanLikeProperty()
+	canLikeProp.AppendGoToSocialCanLike(canLike)
+	policy.SetGoToSocialCanLike(canLikeProp)
+
+	/*
+		CAN REPLY
+	*/
+
+	// Build canReply
+	canReply := streams.NewGoToSocialCanReply()
+
+	// Build canReply.automaticApproval
+	canReplyAutomaticApprovalProp := streams.NewGoToSocialAutomaticApprovalProperty()
+	if err := populateValuesForProp(
+		canReplyAutomaticApprovalProp,
+		status,
+		interactionPolicy.CanReply.AutomaticApproval,
+	); err != nil {
+		return nil, gtserror.Newf("error setting canReply.automaticApproval: %w", err)
+	}
+
+	// Set canReply.automaticApproval
+	canReply.SetGoToSocialAutomaticApproval(canReplyAutomaticApprovalProp)
+
+	// Only bother building manualApproval if it has entries.
+	// This avoids serializing empty array for no good reason.
+	if len(interactionPolicy.CanReply.ManualApproval) != 0 {
+		canReplyManualApprovalProp := streams.NewGoToSocialManualApprovalProperty()
+		if err := populateValuesForProp(
+			canReplyManualApprovalProp,
+			status,
+			interactionPolicy.CanReply.ManualApproval,
+		); err != nil {
+			return nil, gtserror.Newf("error setting canReply.manualApproval: %w", err)
+		}
+
+		// Set canReply.manualApproval.
+		canReply.SetGoToSocialManualApproval(canReplyManualApprovalProp)
+	}
+
+	// Set canReply on the policy.
+	canReplyProp := streams.NewGoToSocialCanReplyProperty()
+	canReplyProp.AppendGoToSocialCanReply(canReply)
+	policy.SetGoToSocialCanReply(canReplyProp)
+
+	/*
+		CAN ANNOUNCE
+	*/
+
+	// Build canAnnounce
+	canAnnounce := streams.NewGoToSocialCanAnnounce()
+
+	// Build canAnnounce.automaticApproval
+	canAnnounceAutomaticApprovalProp := streams.NewGoToSocialAutomaticApprovalProperty()
+	if err := populateValuesForProp(
+		canAnnounceAutomaticApprovalProp,
+		status,
+		interactionPolicy.CanAnnounce.AutomaticApproval,
+	); err != nil {
+		return nil, gtserror.Newf("error setting canAnnounce.automaticApproval: %w", err)
+	}
+
+	// Set canAnnounce.automaticApproval
+	canAnnounce.SetGoToSocialAutomaticApproval(canAnnounceAutomaticApprovalProp)
+
+	// Only bother building manualApproval if it has entries.
+	// This avoids serializing empty array for no good reason.
+	if len(interactionPolicy.CanAnnounce.ManualApproval) != 0 {
+		canAnnounceManualApprovalProp := streams.NewGoToSocialManualApprovalProperty()
+		if err := populateValuesForProp(
+			canAnnounceManualApprovalProp,
+			status,
+			interactionPolicy.CanAnnounce.ManualApproval,
+		); err != nil {
+			return nil, gtserror.Newf("error setting canAnnounce.manualApproval: %w", err)
+		}
+
+		// Set canAnnounce.manualApproval.
+		canAnnounce.SetGoToSocialManualApproval(canAnnounceManualApprovalProp)
+	}
+
+	// Set canAnnounce on the policy.
+	canAnnounceProp := streams.NewGoToSocialCanAnnounceProperty()
+	canAnnounceProp.AppendGoToSocialCanAnnounce(canAnnounce)
+	policy.SetGoToSocialCanAnnounce(canAnnounceProp)
+
+	/*
+		CAN QUOTE
+		todo: GtS doesn't support quote posts yet so
+		just set restrictive quote policy (self only).
+	*/
+
+	canQuote := streams.NewGoToSocialCanQuote()
+	canQuoteAutomaticApprovalProp := streams.NewGoToSocialAutomaticApprovalProperty()
+	authorIRI, err := url.Parse(status.Account.URI)
+	if err != nil {
+		return nil, gtserror.Newf("error setting canQuote.automaticApproval: %w", err)
+	}
+	canQuoteAutomaticApprovalProp.AppendIRI(authorIRI)
+	canQuote.SetGoToSocialAutomaticApproval(canQuoteAutomaticApprovalProp)
+	canQuoteProp := streams.NewGoToSocialCanQuoteProperty()
+	canQuoteProp.AppendGoToSocialCanQuote(canQuote)
+	policy.SetGoToSocialCanQuote(canQuoteProp)
+
+	return policy, nil
+}
+
+// InteractionReqToASAccept converts a *gtsmodel.InteractionRequest
+// to an ActivityStreams Accept, addressed to the interacting account.
+func (c *Converter) InteractionReqToASAccept(
+	ctx context.Context,
+	req *gtsmodel.InteractionRequest,
+) (vocab.ActivityStreamsAccept, error) {
+	accept := streams.NewActivityStreamsAccept()
+
+	acceptID, err := url.Parse(req.ResponseURI)
+	if err != nil {
+		return nil, gtserror.Newf("invalid accept uri: %w", err)
+	}
+
+	actorIRI, err := url.Parse(req.TargetAccount.URI)
+	if err != nil {
+		return nil, gtserror.Newf("invalid account uri: %w", err)
+	}
+
+	objectIRI, err := url.Parse(req.InteractionURI)
+	if err != nil {
+		return nil, gtserror.Newf("invalid object uri: %w", err)
+	}
+
+	if req.TargetStatus == nil {
+		req.TargetStatus, err = c.state.DB.GetStatusByID(ctx, req.TargetStatusID)
+		if err != nil {
+			return nil, gtserror.Newf("db error getting interaction req target status: %w", err)
+		}
+	}
+
+	targetIRI, err := url.Parse(req.TargetStatus.URI)
+	if err != nil {
+		return nil, gtserror.Newf("invalid interaction req target status uri: %w", err)
+	}
+
+	toIRI, err := url.Parse(req.InteractingAccount.URI)
+	if err != nil {
+		return nil, gtserror.Newf("invalid interacting account uri: %w", err)
+	}
+
+	// Set id.
+	ap.SetJSONLDId(accept, acceptID)
+
+	// Actor is the account
+	// Accepting the interaction.
+	ap.AppendActorIRIs(accept, actorIRI)
+
+	// If set, also include the "result" URI
+	// of the interaction Authorization object.
+	if req.AuthorizationURI != "" {
+		resultIRI, err := url.Parse(req.AuthorizationURI)
+		if err != nil {
+			return nil, gtserror.Newf("invalid authorization uri: %w", err)
+		}
+		ap.AppendResultIRIs(accept, resultIRI)
+	}
+
+	polite := req.IsPolite()
+	if polite {
+		// If accepting a polite request, put
+		// a barebones version of the *Request
+		// in the `object` property.
+		var (
+			objProp = streams.NewActivityStreamsObjectProperty()
+			ir      ap.InteractionRequestable
+		)
+		switch req.InteractionType {
+		case gtsmodel.InteractionLike:
+			v := streams.NewGoToSocialLikeRequest()
+			objProp.AppendGoToSocialLikeRequest(v)
+			ir = v
+		case gtsmodel.InteractionReply:
+			v := streams.NewGoToSocialReplyRequest()
+			objProp.AppendGoToSocialReplyRequest(v)
+			ir = v
+		case gtsmodel.InteractionAnnounce:
+			v := streams.NewGoToSocialAnnounceRequest()
+			objProp.AppendGoToSocialAnnounceRequest(v)
+			ir = v
+		}
+
+		// URI of the interaction request.
+		if err := ap.SetJSONLDIdStr(ir, req.InteractionRequestURI); err != nil {
+			return nil, err
+		}
+
+		// URI of the interacting actor.
+		ap.AppendActorIRIs(ir, toIRI)
+
+		// URI of the status.
+		ap.AppendObjectIRIs(ir, targetIRI)
+
+		// URI of the interaction.
+		ap.AppendInstrumentIRIs(ir, objectIRI)
+
+		// Set the thing.
+		accept.SetActivityStreamsObject(objProp)
+
+	} else {
+		// If accepting an impolite request,
+		// just set interaction URI as object
+		// and target status IRI as target.
+		ap.AppendObjectIRIs(accept, objectIRI)
+		ap.AppendTargetIRIs(accept, targetIRI)
+	}
+
+	// Address to the owner
+	// of interaction URI.
+	ap.AppendTo(accept, toIRI)
+
+	// If the request is polite, send
+	// the Accept only to the requester,
+	// no need to cc anything.
+	if polite {
+		return accept, nil
+	}
+
+	// If the request was impolite, it's
+	// helpful for federation to distribute
+	// the Accept to our followers as well,
+	// depending on the type of interaction.
+
+	var cc bool
+	switch req.InteractionType {
+
+	case gtsmodel.InteractionLike:
+		// Accept of Like doesn't get cc'd
+		// because it's not that important,
+		// as Likes are usually only ever
+		// sent to the post author.
+
+	case gtsmodel.InteractionReply:
+		// Accept of reply gets cc'd.
+		cc = true
+
+	case gtsmodel.InteractionAnnounce:
+		// Accept of announce gets cc'd.
+		cc = true
+	}
+
+	if cc {
+		publicIRI := ap.PublicIRI()
+
+		followersIRI, err := url.Parse(req.TargetAccount.FollowersURI)
+		if err != nil {
+			return nil, gtserror.Newf("invalid followers uri: %w", err)
+		}
+
+		ap.AppendCc(accept, publicIRI, followersIRI)
+	}
+
+	return accept, nil
+}
+
+// InteractionReqToASReject converts a *gtsmodel.InteractionRequest
+// to an ActivityStreams Reject, addressed to the interacting account.
+func (c *Converter) InteractionReqToASReject(
+	ctx context.Context,
+	req *gtsmodel.InteractionRequest,
+) (vocab.ActivityStreamsReject, error) {
+	reject := streams.NewActivityStreamsReject()
+
+	rejectID, err := url.Parse(req.ResponseURI)
+	if err != nil {
+		return nil, gtserror.Newf("invalid reject uri: %w", err)
+	}
+
+	actorIRI, err := url.Parse(req.TargetAccount.URI)
+	if err != nil {
+		return nil, gtserror.Newf("invalid account uri: %w", err)
+	}
+
+	objectIRI, err := url.Parse(req.InteractionURI)
+	if err != nil {
+		return nil, gtserror.Newf("invalid object uri: %w", err)
+	}
+
+	if req.TargetStatus == nil {
+		req.TargetStatus, err = c.state.DB.GetStatusByID(ctx, req.TargetStatusID)
+		if err != nil {
+			return nil, gtserror.Newf("db error getting interaction req target status: %w", err)
+		}
+	}
+
+	targetIRI, err := url.Parse(req.TargetStatus.URI)
+	if err != nil {
+		return nil, gtserror.Newf("invalid interaction req target status uri: %w", err)
+	}
+
+	toIRI, err := url.Parse(req.InteractingAccount.URI)
+	if err != nil {
+		return nil, gtserror.Newf("invalid interacting account uri: %w", err)
+	}
+
+	// Set id.
+	ap.SetJSONLDId(reject, rejectID)
+
+	// Actor is the account
+	// Rejecting the interaction.
+	ap.AppendActorIRIs(reject, actorIRI)
+
+	polite := req.IsPolite()
+	if polite {
+		// If rejecting a polite request, put
+		// a barebones version of the *Request
+		// in the `object` property.
+		var (
+			objProp = streams.NewActivityStreamsObjectProperty()
+			ir      ap.InteractionRequestable
+		)
+		switch req.InteractionType {
+		case gtsmodel.InteractionLike:
+			v := streams.NewGoToSocialLikeRequest()
+			objProp.AppendGoToSocialLikeRequest(v)
+			ir = v
+		case gtsmodel.InteractionReply:
+			v := streams.NewGoToSocialReplyRequest()
+			objProp.AppendGoToSocialReplyRequest(v)
+			ir = v
+		case gtsmodel.InteractionAnnounce:
+			v := streams.NewGoToSocialAnnounceRequest()
+			objProp.AppendGoToSocialAnnounceRequest(v)
+			ir = v
+		}
+
+		// URI of the interaction request.
+		if err := ap.SetJSONLDIdStr(ir, req.InteractionRequestURI); err != nil {
+			return nil, err
+		}
+
+		// URI of the interacting actor.
+		ap.AppendActorIRIs(ir, toIRI)
+
+		// URI of the status.
+		ap.AppendObjectIRIs(ir, targetIRI)
+
+		// URI of the interaction.
+		ap.AppendInstrumentIRIs(ir, objectIRI)
+
+		// Set the thing.
+		reject.SetActivityStreamsObject(objProp)
+
+	} else {
+		// If rejecting an impolite request,
+		// just set interaction URI as object
+		// and target status IRI as target.
+		ap.AppendObjectIRIs(reject, objectIRI)
+		ap.AppendTargetIRIs(reject, targetIRI)
+	}
+
+	// Address to the owner
+	// of interaction URI.
+	ap.AppendTo(reject, toIRI)
+
+	// If the request is polite, send
+	// the Reject only to the requester,
+	// no need to cc anything.
+	if polite {
+		return reject, nil
+	}
+
+	// If the request was impolite, it's
+	// helpful for federation to distribute
+	// the Reject to our followers as well,
+	// depending on the type of interaction.
+
+	var cc bool
+	switch req.InteractionType {
+
+	case gtsmodel.InteractionLike:
+		// Reject of Like doesn't get cc'd
+		// because it's not that important.
+
+	case gtsmodel.InteractionReply:
+		// Reject of reply gets cc'd.
+		cc = true
+
+	case gtsmodel.InteractionAnnounce:
+		// Reject of announce gets cc'd.
+		cc = true
+	}
+
+	if cc {
+		publicIRI := ap.PublicIRI()
+
+		followersIRI, err := url.Parse(req.TargetAccount.FollowersURI)
+		if err != nil {
+			return nil, gtserror.Newf("invalid followers uri: %w", err)
+		}
+
+		ap.AppendCc(reject, publicIRI, followersIRI)
+	}
+
+	return reject, nil
+}
+
+// InteractionReqToASAuthorization converts an approved *gtsmodel.InteractionRequest
+// to a LikeAuthorization, ReplyAuthorization, or AnnounceAuthorization object.
+//
+// End result will look something like this:
+//
+//	{
+//	  "@context": [
+//	    "https://gotosocial.org/ns",
+//	    "https://www.w3.org/ns/activitystreams"
+//	  ],
+//	  "attributedTo": "http://localhost:8080/users/the_mighty_zork",
+//	  "id": "http://localhost:8080/users/the_mighty_zork/authorizations/01J1AKMZ8JE5NW0ZSFTRC1JJNE",
+//	  "interactingObject": "https://fossbros-anonymous.io/users/foss_satan/likes/01J1AKRRHQ6MDDQHV0TP716T2K",
+//	  "interactionTarget": "http://localhost:8080/users/the_mighty_zork/statuses/01JJYCVKCXB9JTQD1XW2KB8MT3",
+//	  "type": "LikeAuthorization"
+//	}
+func (c *Converter) InteractionReqToASAuthorization(
+	ctx context.Context,
+	req *gtsmodel.InteractionRequest,
+) (ap.Authorizationable, error) {
+	if !req.IsAccepted() {
+		const text = "cannot convert not-accepted interaction request to Authorization type"
+		return nil, gtserror.New(text)
+	}
+
+	if err := c.state.DB.PopulateInteractionRequest(ctx, req); err != nil {
+		return nil, gtserror.Newf("error populating interaction request: %w", err)
+	}
+
+	var auth ap.Authorizationable
+	switch req.InteractionType {
+	case gtsmodel.InteractionLike:
+		auth = streams.NewGoToSocialLikeAuthorization()
+	case gtsmodel.InteractionReply:
+		auth = streams.NewGoToSocialReplyAuthorization()
+	case gtsmodel.InteractionAnnounce:
+		auth = streams.NewGoToSocialAnnounceAuthorization()
+	}
+
+	// Set the ID.
+	if err := ap.SetJSONLDIdStr(auth, req.AuthorizationURI); err != nil {
+		return nil, err
+	}
+
+	// Set attributed to actor URI.
+	attributedToURI, err := url.Parse(req.TargetAccount.URI)
+	if err != nil {
+		return nil, gtserror.Newf("invalid target account URI: %w", err)
+	}
+	ap.AppendAttributedTo(auth, attributedToURI)
+
+	// Set interaction URI (eg., uri of the fave, reply, or announce).
+	intObjURI, err := url.Parse(req.InteractionURI)
+	if err != nil {
+		return nil, gtserror.Newf("invalid interaction URI: %w", err)
+	}
+	ap.AppendInteractingObject(auth, intObjURI)
+
+	// Set interaction target URI (ie., uri of the status interacted with).
+	intTargetURI, err := url.Parse(req.TargetStatus.URI)
+	if err != nil {
+		return nil, gtserror.Newf("invalid interaction target URI: %w", err)
+	}
+	ap.AppendInteractionTarget(auth, intTargetURI)
+
+	return auth, nil
+}
+
+// appendASInteractionAuthorization is a utility function
+// that sets `approvedBy`, or (if possible) `likeAuthorization`,
+// `replyAuthorization`, and/or `announceAuthorization`.
+func (c *Converter) appendASInteractionAuthorization(
+	ctx context.Context,
+	approvedByURIStr string,
+	t vocab.Type,
+) error {
+	// ApprovedByURI is the URI of an
+	// Authorization for this interaction.
+	approvedByURI, err := url.Parse(approvedByURIStr)
+	if err != nil {
+		return gtserror.Newf("error parsing approvedByURIStr: %w", err)
+	}
+
+	// Fetch relevant approved interaction
+	// request for this approvedByURIStr.
+	intReq, err := c.state.DB.GetInteractionRequestByAuthorizationURI(
+		gtscontext.SetBarebones(ctx),
+		approvedByURIStr,
+	)
+	if err != nil && !errors.Is(err, db.ErrNoEntries) {
+		return gtserror.Newf("db error checking for int req: %w", err)
+	}
+
+	// If the interaction request is nil,
+	// that means we originally sent out
+	// the interaction request impolitely,
+	// and it was accepted impolitely.
+	// Ie., behavior from <= v0.20.0.
+	//
+	// If this is so, just set `approvedBy`
+	// to given approvedByURIStr and bail,
+	// as there's nothing else we can do.
+	if intReq == nil {
+		if wap, ok := t.(ap.WithApprovedBy); ok {
+			ap.SetApprovedBy(wap, approvedByURI)
+		}
+		return nil
+	}
+
+	// Make sure interaction request
+	// has actually been accepted.
+	if !intReq.IsAccepted() {
+		return gtserror.Newf(
+			"approvedByURIStr %s corresponded to not-accepted interaction request %s",
+			approvedByURIStr, intReq.ID,
+		)
+	}
+
+	// Set the appropriate authorization
+	// property depending on type.
+	switch intReq.InteractionType {
+	case gtsmodel.InteractionLike:
+		if wla, ok := t.(ap.WithLikeAuthorization); ok {
+			ap.SetLikeAuthorization(wla, approvedByURI)
+		}
+	case gtsmodel.InteractionReply:
+		if wra, ok := t.(ap.WithReplyAuthorization); ok {
+			ap.SetReplyAuthorization(wra, approvedByURI)
+		}
+	case gtsmodel.InteractionAnnounce:
+		if waa, ok := t.(ap.WithAnnounceAuthorization); ok {
+			ap.SetAnnounceAuthorization(waa, approvedByURI)
+		}
+	}
+
+	return nil
+}
+
+// InteractionReqToASInteractionRequestable converts the given
+// interaction request to either a LikeRequest, ReplyRequest,
+// or AnnounceRequest, with appropriate instrument and addressing.
+//
+// Result will look something like:
+//
+//	{
+//	  "@context": [... blah blah blah ...],
+//	  "actor": "http://fossbros-anonymous.io/users/foss_satan",
+//	  "id": "https://fossbros-anonymous.io/users/foss_satan/interaction_requests/01J1AKRRHQ6MDDQHV0TP716T2K",
+//	  "instrument": { [... the note that foss_satan is replying with ...] },
+//	  "object": "http://localhost:8080/users/the_mighty_zork/statuses/01JJYCVKCXB9JTQD1XW2KB8MT3",
+//	  "to": "http://localhost:8080/users/the_mighty_zork",
+//	  "type": "ReplyRequest"
+//	}
+func (c *Converter) InteractionReqToASInteractionRequestable(
+	ctx context.Context,
+	req *gtsmodel.InteractionRequest,
+) (ap.InteractionRequestable, error) {
+
+	// Actor of the interaction aka the interacting account.
+	actorIRI, err := url.Parse(req.InteractingAccount.URI)
+	if err != nil {
+		return nil, gtserror.Newf("invalid account uri: %w", err)
+	}
+
+	// Object of the interaction aka the target status.
+	objectIRI, err := url.Parse(req.TargetStatus.URI)
+	if err != nil {
+		return nil, gtserror.Newf("invalid object uri: %w", err)
+	}
+
+	// Account targeted by the interaction.
+	toIRI, err := url.Parse(req.TargetAccount.URI)
+	if err != nil {
+		return nil, gtserror.Newf("invalid to uri: %w", err)
+	}
+
+	// Exact type of InteractionRequestable varies
+	// depending on whether this is a LikeRequest,
+	// ReplyRequest, or AnnounceRequest.
+	var (
+		v              ap.InteractionRequestable
+		instrumentProp = streams.NewActivityStreamsInstrumentProperty()
+	)
+	switch req.InteractionType {
+
+	// LikeRequest
+	case gtsmodel.InteractionLike:
+		v = streams.NewGoToSocialLikeRequest()
+		like, err := c.FaveToAS(ctx, req.Like)
+		if err != nil {
+			return nil, gtserror.Newf("error converting like: %w", err)
+		}
+		instrumentProp.AppendActivityStreamsLike(like)
+
+	// ReplyRequest
+	case gtsmodel.InteractionReply:
+		v = streams.NewGoToSocialReplyRequest()
+		statusable, err := c.StatusToAS(ctx, req.Reply)
+		if err != nil {
+			return nil, gtserror.Newf("error converting reply: %w", err)
+		}
+
+		// If normal status, append as note.
+		// If a poll, append as question.
+		switch t := statusable.(type) {
+		case vocab.ActivityStreamsNote:
+			instrumentProp.AppendActivityStreamsNote(t)
+		case vocab.ActivityStreamsQuestion:
+			instrumentProp.AppendActivityStreamsQuestion(t)
+		default:
+			return nil, gtserror.Newf("type %T not supported as instrument of ReplyRequest", t)
+		}
+
+	// AnnounceRequest
+	case gtsmodel.InteractionAnnounce:
+		v = streams.NewGoToSocialAnnounceRequest()
+		announce, err := c.BoostToAS(ctx, req.Announce)
+		if err != nil {
+			return nil, gtserror.Newf("error converting announce: %w", err)
+		}
+		instrumentProp.AppendActivityStreamsAnnounce(announce)
+	}
+
+	// Set ID.
+	if err := ap.SetJSONLDIdStr(v, req.InteractionRequestURI); err != nil {
+		return nil, gtserror.Newf("error setting id: %w", err)
+	}
+
+	// Set actor IRI.
+	ap.AppendActorIRIs(v, actorIRI)
+
+	// Set object IRI.
+	ap.AppendObjectIRIs(v, objectIRI)
+
+	// Set to IRI.
+	ap.AppendTo(v, toIRI)
+
+	// Set instrument.
+	v.SetActivityStreamsInstrument(instrumentProp)
+
+	return v, nil
+}

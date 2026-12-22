@@ -1,0 +1,10 @@
+.github
+.vscode
+archive
+dist
+docs
+example
+scripts
+test
+testrig
+vendor

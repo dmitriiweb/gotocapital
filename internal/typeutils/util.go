@@ -1,0 +1,336 @@
+// GoToSocial
+// Copyright (C) GoToSocial Authors admin@gotosocial.org
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//
+// This program is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with this program.  If not, see <http://www.gnu.org/licenses/>.
+
+package typeutils
+
+import (
+	"context"
+	"errors"
+	"math"
+	"net/url"
+	"path"
+	"slices"
+	"strconv"
+	"strings"
+
+	"code.superseriousbusiness.org/gopkg/buffers"
+	apimodel "code.superseriousbusiness.org/gotosocial/internal/api/model"
+	"code.superseriousbusiness.org/gotosocial/internal/config"
+	"code.superseriousbusiness.org/gotosocial/internal/db"
+	"code.superseriousbusiness.org/gotosocial/internal/gtserror"
+	"code.superseriousbusiness.org/gotosocial/internal/gtsmodel"
+	"code.superseriousbusiness.org/gotosocial/internal/regexes"
+	"code.superseriousbusiness.org/gotosocial/internal/text"
+	"code.superseriousbusiness.org/gotosocial/internal/util"
+)
+
+// toAPISize converts a set of media dimensions
+// to mastodon API compatible size string.
+func toAPISize(width, height int) string {
+	return strconv.Itoa(width) +
+		"x" +
+		strconv.Itoa(height)
+}
+
+// toAPIFrameRate converts a media framerate ptr
+// to mastodon API compatible framerate string.
+func toAPIFrameRate(framerate *float32) string {
+	if framerate == nil {
+		return ""
+	}
+	// The masto api expects this as a string in
+	// the format `integer/1`, so 30fps is `30/1`.
+	round := math.Round(float64(*framerate))
+	return strconv.Itoa(int(round)) + "/1"
+}
+
+type statusInteractions struct {
+	Favourited bool
+	Muted      bool
+	Bookmarked bool
+	Reblogged  bool
+	Pinned     bool
+}
+
+func (c *Converter) interactionsWithStatusForAccount(ctx context.Context, s *gtsmodel.Status, requester *gtsmodel.Account) (si statusInteractions, err error) {
+	if requester == nil {
+		return
+	}
+
+	si.Favourited, err = c.state.DB.IsStatusFavedBy(ctx, s.ID, requester.ID)
+	if err != nil {
+		return si, gtserror.Newf("error checking if requesting account has faved status: %w", err)
+	}
+
+	si.Reblogged, err = c.state.DB.IsStatusBoostedBy(ctx, s.ID, requester.ID)
+	if err != nil {
+		return si, gtserror.Newf("error checking if requesting account has reblogged status: %w", err)
+	}
+
+	si.Muted, err = c.state.DB.IsThreadMutedByAccount(ctx, s.ThreadID, requester.ID)
+	if err != nil {
+		return si, gtserror.Newf("error checking if requesting account has muted status: %w", err)
+	}
+
+	si.Bookmarked, err = c.state.DB.IsStatusBookmarkedBy(ctx, requester.ID, s.ID)
+	if err != nil {
+		return si, gtserror.Newf("error checking if requesting account has bookmarked status: %w", err)
+	}
+
+	// The only time 'pinned' should be true is if the
+	// requesting account is looking at its OWN status.
+	if s.AccountID == requester.ID {
+		si.Pinned, err = c.state.DB.IsStatusPinned(ctx, requester.ID, s.ID)
+		if err != nil {
+			return si, gtserror.Newf("error checking if requesting account has pinned status: %w", err)
+		}
+	}
+
+	return si, nil
+}
+
+func misskeyReportInlineURLs(content string) []*url.URL {
+	m := regexes.MisskeyReportNotes.FindAllStringSubmatch(content, -1)
+	urls := make([]*url.URL, 0, len(m))
+	for _, sm := range m {
+		url, err := url.Parse(sm[1])
+		if err == nil && url != nil {
+			urls = append(urls, url)
+		}
+	}
+	return urls
+}
+
+func (c *Converter) linksToHTML(
+	ctx context.Context,
+	linkIDs []gtsmodel.LinkID,
+	links []*gtsmodel.Link,
+) (string, error) {
+	l := len(linkIDs)
+	if l == 0 {
+		// Nothing to do.
+		return "", nil
+	}
+
+	// Make sure equal length
+	// slices to avoid panic.
+	if len(links) != l {
+		return "", gtserror.New("len(links) != len(linkIDs)")
+	}
+
+	// Extract out-of-body URIs from links.
+	urls := make([]*url.URL, 0, l)
+	for i, linkID := range linkIDs {
+		if linkID.InBody() {
+			// Link is already in body,
+			// no need to append it.
+			continue
+		}
+
+		// Ensure link
+		// is populated.
+		link := links[i]
+		err := c.state.DB.PopulateLink(ctx, link)
+		if err != nil {
+			return "", gtserror.Newf("error populating link: %w", err)
+		}
+
+		// Depunify domain host for nicer presentation.
+		link.URLParsed.Host, err = util.DePunify(link.URLParsed.Host)
+		if err != nil {
+			return "", gtserror.Newf("error depunifying link: %w", err)
+		}
+
+		urls = append(urls, link.URLParsed)
+	}
+
+	if len(urls) == 0 {
+		// No relevant
+		// URLs to write.
+		return "", nil
+	}
+
+	// Format links as
+	// list of anchors.
+	buf := buffers.Get1k()
+	buf.B = append(buf.B, "<ul>"...)
+	for _, uri := range urls {
+		urlStr := uri.String()
+		buf.B = append(buf.B, "<li>"...)
+		buf.B = append(buf.B, "<a href=\""+urlStr+"\">"...)
+		buf.B = append(buf.B, urlStr...)
+		buf.B = append(buf.B, "</a>"...)
+		buf.B = append(buf.B, "</li>"...)
+	}
+	buf.B = append(buf.B, "</ul>"...)
+
+	// Finish with the buffer.
+	str := string(buf.B)
+	buffers.Put1k(buf)
+
+	// Run HTML snippet through the
+	// sanitizer to catch devious links.
+	return text.SanitizeHTML(str), nil
+}
+
+// placeholderAttachments separates any attachments with missing local URL
+// out of the given slice, and returns a piece of text containing links to
+// those attachments, as well as the slice of remaining "known" attachments.
+// If there are no unknown-type attachments in the provided slice, an empty
+// string and the original slice will be returned.
+//
+// Returned text will be run through the sanitizer before being returned, to
+// ensure that malicious links don't cause issues.
+//
+// Example:
+//
+//	<div class="gts-system-message gts-placeholder-attachments">
+//		<hr>
+//		<p><i lang="en">ℹ️ Note from your.instance.com: 2 attachment(s) in this status were not downloaded. Treat the following external link(s) with care:</i></p>
+//		<ul>
+//			<li><a href="http://example.org/fileserver/01HE7Y659ZWZ02JM4AWYJZ176Q/attachment/original/01HE7ZGJYTSYMXF927GF9353KR.svg" rel="nofollow noreferrer noopener" target="_blank">01HE7ZGJYTSYMXF927GF9353KR.svg</a> [SVG line art of a sloth, public domain]</li>
+//			<li><a href="http://example.org/fileserver/01HE7Y659ZWZ02JM4AWYJZ176Q/attachment/original/01HE892Y8ZS68TQCNPX7J888P3.mp3" rel="nofollow noreferrer noopener" target="_blank">01HE892Y8ZS68TQCNPX7J888P3.mp3</a> [Jolly salsa song, public domain.]</li>
+//		</ul>
+//	</div>
+func placeholderAttachments(arr []*apimodel.Attachment) (string, []*apimodel.Attachment) {
+	var nonLocal []*apimodel.Attachment
+
+	// Extract non-locally stored attachments into a new slice,
+	// deleting them from input slice. This checks whether any
+	// download error has been set, which will only happen in the
+	// case that we successfully finish processing an attachment.
+	arr = slices.DeleteFunc(arr, func(elem *apimodel.Attachment) bool {
+		if elem.Error != nil {
+			nonLocal = append(nonLocal, elem)
+			return true
+		}
+		return false
+	})
+
+	if len(nonLocal) == 0 {
+		// No non-locally
+		// stored media.
+		return "", arr
+	}
+
+	var note strings.Builder
+	note.WriteString(`<hr>`)
+	note.WriteString(`<p><i lang="en">ℹ️ Note from `)
+	note.WriteString(config.GetHost())
+	note.WriteString(`: `)
+	note.WriteString(strconv.Itoa(len(nonLocal)))
+
+	if len(nonLocal) > 1 {
+		// Use plural word form.
+		note.WriteString(` attachments in this status were not downloaded. ` +
+			`Treat the following external links with care:`)
+	} else {
+		// Use singular word form.
+		note.WriteString(` attachment in this status was not downloaded. ` +
+			`Treat the following external link with care:`)
+	}
+
+	note.WriteString(`</i></p><ul>`)
+	for _, a := range nonLocal {
+		note.WriteString(`<li>`)
+		note.WriteString(`<a href="`)
+		note.WriteString(*a.RemoteURL)
+		note.WriteString(`">`)
+		note.WriteString(path.Base(*a.RemoteURL))
+		note.WriteString(`</a>`)
+		if d := a.Description; d != nil && *d != "" {
+			note.WriteString(` [`)
+			note.WriteString(*d)
+			note.WriteString(`]`)
+		}
+		note.WriteString(` (error: `)
+		note.WriteString(*a.Error)
+		note.WriteString(`)`)
+		note.WriteString(`</li>`)
+	}
+	note.WriteString(`</ul>`)
+
+	return systemMessage("gts-placeholder-attachments", note.String()), arr
+}
+
+func (c *Converter) pendingReplyNote(
+	ctx context.Context,
+	s *gtsmodel.Status,
+) (string, error) {
+	intReq, err := c.state.DB.GetInteractionRequestByInteractionURI(ctx, s.URI)
+	if err != nil && !errors.Is(err, db.ErrNoEntries) {
+		// Something's gone wrong.
+		err := gtserror.Newf("db error getting interaction request for %s: %w", s.URI, err)
+		return "", err
+	}
+
+	// No interaction request present
+	// for this status. Race condition?
+	if intReq == nil {
+		return "", nil
+	}
+
+	var (
+		proto = config.GetProtocol()
+		host  = config.GetHost()
+
+		// Build the settings panel URL at which the user
+		// can view + approve/reject the interaction request.
+		//
+		// Eg., https://example.org/settings/user/interaction_requests/01J5QVXCCEATJYSXM9H6MZT4JR
+		settingsURL = proto + "://" + host + "/settings/user/interaction_requests/" + intReq.ID
+	)
+
+	var note strings.Builder
+	note.WriteString(`<hr><p><i lang="en">ℹ️ Note from `)
+	note.WriteString(host)
+	note.WriteString(`: This reply is pending your approval. You can quickly accept it by liking, boosting or replying to it. You can also accept or reject it at the following link: <a href="`)
+	note.WriteString(settingsURL)
+	note.WriteString(`" rel="noreferrer noopener" target="_blank">`)
+	note.WriteString(settingsURL)
+	note.WriteString(`</a>.</i></p>`)
+
+	return systemMessage("gts-pending-reply", note.String()), nil
+}
+
+func ownPendingStatusNote() string {
+	var note strings.Builder
+	note.WriteString(`<hr><p><i lang="en">ℹ️ Note from `)
+	note.WriteString(config.GetHost())
+	note.WriteString(`: Your reply is awaiting approval by the replied-to account. You must wait for your reply to be approved before you can make further posts below it.</i></p>`)
+	return systemMessage("gts-pending-reply", note.String())
+}
+
+// systemMessage wraps a note with a div with semantic classes that aren't allowed through the sanitizer,
+// but may be emitted to the client as an addition to the status's actual content.
+// Clients may want to display these specially or suppress them in favor of their own UI.
+//
+// messageClass must be valid inside an HTML attribute and should be one or more classes starting with `gts-`.
+func systemMessage(
+	messageClass string,
+	unsanitizedNoteHTML string,
+) string {
+	var wrappedNote strings.Builder
+
+	wrappedNote.WriteString(`<div class="gts-system-message `)
+	wrappedNote.WriteString(messageClass)
+	wrappedNote.WriteString(`">`)
+	wrappedNote.WriteString(text.SanitizeHTML(unsanitizedNoteHTML))
+	wrappedNote.WriteString(`</div>`)
+
+	return wrappedNote.String()
+}

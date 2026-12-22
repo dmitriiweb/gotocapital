@@ -1,0 +1,463 @@
+// GoToSocial
+// Copyright (C) GoToSocial Authors admin@gotosocial.org
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//
+// This program is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with this program.  If not, see <http://www.gnu.org/licenses/>.
+
+package util
+
+import (
+	"errors"
+	"fmt"
+	"strconv"
+	"strings"
+
+	"code.superseriousbusiness.org/gotosocial/internal/gtserror"
+	"code.superseriousbusiness.org/gotosocial/internal/gtsmodel"
+)
+
+const (
+	/* API version keys */
+
+	APIVersionKey = "api_version"
+	APIv1         = "v1"
+	APIv2         = "v2"
+
+	/* Common keys */
+
+	IDKey              = "id"
+	LimitKey           = "limit"
+	LocalKey           = "local"
+	MaxIDKey           = "max_id"
+	SinceIDKey         = "since_id"
+	MinIDKey           = "min_id"
+	UsernameKey        = "username"
+	AccountIDKey       = "account_id"
+	TargetAccountIDKey = "target_account_id"
+	ResolvedKey        = "resolved"
+	UnresolvedKey      = "unresolved"
+	OffsetKey          = "offset"
+	DomainKey          = "domain"
+	OrderKey           = "order"
+
+	/* AP endpoint keys */
+
+	OnlyOtherAccountsKey = "only_other_accounts"
+
+	/* Search keys */
+
+	SearchExcludeUnreviewedKey = "exclude_unreviewed"
+	SearchFollowingKey         = "following"
+	SearchLookupKey            = "acct"
+	SearchQueryKey             = "q"
+	SearchResolveKey           = "resolve"
+	SearchTypeKey              = "type"
+
+	/* Tag keys */
+
+	TagNameKey = "tag_name"
+
+	/* Domain permission keys */
+
+	DomainPermissionExportKey         = "export"
+	DomainPermissionImportKey         = "import"
+	DomainPermissionSubscriptionIDKey = "subscription_id"
+	DomainPermissionPermTypeKey       = "permission_type"
+
+	/* Admin query keys */
+
+	AdminRemoteKey         = "remote"
+	AdminActiveKey         = "active"
+	AdminPendingKey        = "pending"
+	AdminDisabledKey       = "disabled"
+	AdminSilencedKey       = "silenced"
+	AdminSuspendedKey      = "suspended"
+	AdminSensitizedKey     = "sensitized"
+	AdminDisplayNameKey    = "display_name"
+	AdminByDomainKey       = "by_domain"
+	AdminEmailKey          = "email"
+	AdminIPKey             = "ip"
+	AdminStaffKey          = "staff"
+	AdminOriginKey         = "origin"
+	AdminStatusKey         = "status"
+	AdminPermissionsKey    = "permissions"
+	AdminRoleIDsKey        = "role_ids[]"
+	AdminInvitedByKey      = "invited_by"
+	AdminWithErrorsOnlyKey = "with_errors_only"
+
+	/* Interaction policy + request keys */
+
+	InteractionStatusIDKey   = "status_id"
+	InteractionFavouritesKey = "favourites"
+	InteractionRepliesKey    = "replies"
+	InteractionReblogsKey    = "reblogs"
+
+	/* Web view keys */
+
+	WebIncludeBoostsKey = "include_boosts"
+
+	/* Relay-related keys */
+
+	RelayMatcherIDKey = "matcher_id"
+)
+
+/*
+	Parse functions for *OPTIONAL* parameters with default values.
+*/
+
+func ParseMaxID(value string, defaultValue string) string {
+	if value == "" {
+		return defaultValue
+	}
+
+	return value
+}
+
+func ParseSinceID(value string, defaultValue string) string {
+	if value == "" {
+		return defaultValue
+	}
+
+	return value
+}
+
+func ParseMinID(value string, defaultValue string) string {
+	if value == "" {
+		return defaultValue
+	}
+
+	return value
+}
+
+func ParseLimit(value string, defaultValue int, max, min int) (int, gtserror.WithCode) {
+	i, err := parseInt(value, defaultValue, max, min, LimitKey)
+	if err != nil {
+		return 0, err
+	}
+
+	return i, nil
+}
+
+func ParseLocal(value string, defaultValue bool) (bool, gtserror.WithCode) {
+	return parseBool(value, defaultValue, LocalKey)
+}
+
+func ParseResolved(value string, defaultValue *bool) (*bool, gtserror.WithCode) {
+	return parseBoolPtr(value, defaultValue, ResolvedKey)
+}
+
+func ParseSearchExcludeUnreviewed(value string, defaultValue bool) (bool, gtserror.WithCode) {
+	return parseBool(value, defaultValue, SearchExcludeUnreviewedKey)
+}
+
+func ParseSearchFollowing(value string, defaultValue bool) (bool, gtserror.WithCode) {
+	return parseBool(value, defaultValue, SearchFollowingKey)
+}
+
+func ParseOffset(value string, defaultValue int, max, min int) (int, gtserror.WithCode) {
+	return parseInt(value, defaultValue, max, min, OffsetKey)
+}
+
+func ParseSearchResolve(value string, defaultValue bool) (bool, gtserror.WithCode) {
+	return parseBool(value, defaultValue, SearchResolveKey)
+}
+
+func ParseDomainPermissionExport(value string, defaultValue bool) (bool, gtserror.WithCode) {
+	return parseBool(value, defaultValue, DomainPermissionExportKey)
+}
+
+func ParseDomainPermissionImport(value string, defaultValue bool) (bool, gtserror.WithCode) {
+	return parseBool(value, defaultValue, DomainPermissionImportKey)
+}
+
+func ParseOnlyOtherAccounts(value string, defaultValue bool) (bool, gtserror.WithCode) {
+	return parseBool(value, defaultValue, OnlyOtherAccountsKey)
+}
+
+func ParseAdminRemote(value string, defaultValue bool) (bool, gtserror.WithCode) {
+	return parseBool(value, defaultValue, AdminRemoteKey)
+}
+
+func ParseAdminActive(value string, defaultValue bool) (bool, gtserror.WithCode) {
+	return parseBool(value, defaultValue, AdminActiveKey)
+}
+
+func ParseAdminPending(value string, defaultValue bool) (bool, gtserror.WithCode) {
+	return parseBool(value, defaultValue, AdminPendingKey)
+}
+
+func ParseAdminDisabled(value string, defaultValue bool) (bool, gtserror.WithCode) {
+	return parseBool(value, defaultValue, AdminDisabledKey)
+}
+
+func ParseAdminSilenced(value string, defaultValue bool) (bool, gtserror.WithCode) {
+	return parseBool(value, defaultValue, AdminSilencedKey)
+}
+
+func ParseAdminSuspended(value string, defaultValue bool) (bool, gtserror.WithCode) {
+	return parseBool(value, defaultValue, AdminSuspendedKey)
+}
+
+func ParseAdminStaff(value string, defaultValue bool) (bool, gtserror.WithCode) {
+	return parseBool(value, defaultValue, AdminStaffKey)
+}
+
+func ParseAdminWithErrorsOnly(value string, defaultValue bool) (bool, gtserror.WithCode) {
+	return parseBool(value, defaultValue, AdminWithErrorsOnlyKey)
+}
+
+func ParseAdminResolved(value string) (bool, gtserror.WithCode) {
+	return parsePresent(value)
+}
+
+func ParseAdminUnresolved(value string) (bool, gtserror.WithCode) {
+	return parsePresent(value)
+}
+
+func ParseInteractionFavourites(value string, defaultValue bool) (bool, gtserror.WithCode) {
+	return parseBool(value, defaultValue, InteractionFavouritesKey)
+}
+
+func ParseInteractionReplies(value string, defaultValue bool) (bool, gtserror.WithCode) {
+	return parseBool(value, defaultValue, InteractionRepliesKey)
+}
+
+func ParseInteractionReblogs(value string, defaultValue bool) (bool, gtserror.WithCode) {
+	return parseBool(value, defaultValue, InteractionReblogsKey)
+}
+
+func ParseWebIncludeBoosts(value string, defaultValue *bool) (*bool, gtserror.WithCode) {
+	return parseBoolPtr(value, defaultValue, WebIncludeBoostsKey)
+}
+
+func ParseDirectoryOrder(value string, defaultValue gtsmodel.DirectoryOrderBy) (gtsmodel.DirectoryOrderBy, gtserror.WithCode) {
+	switch strings.ToLower(value) {
+	case "":
+		return defaultValue, nil
+	case "active":
+		return gtsmodel.DirectoryOrderByActive, nil
+	case "new":
+		return gtsmodel.DirectoryOrderByNew, nil
+	default:
+		const errText = "invalid value for order, valid values are '', 'active', or 'new'"
+		return gtsmodel.DirectoryOrderByUnknown, gtserror.NewErrorBadRequest(errors.New(errText), errText)
+	}
+}
+
+func ParseInstancesOrder(value string, defaultValue gtsmodel.InstanceOrderBy) (gtsmodel.InstanceOrderBy, gtserror.WithCode) {
+	switch strings.ToLower(value) {
+	case "":
+		return defaultValue, nil
+	case "alphabetical":
+		return gtsmodel.InstanceOrderByAlphabetical, nil
+	case "first_seen":
+		return gtsmodel.InstanceOrderByFirstSeen, nil
+	default:
+		const errText = "invalid value for order, valid values are '', 'alphabetical', or 'first_seen'"
+		return gtsmodel.InstanceOrderByUnknown, gtserror.NewErrorBadRequest(errors.New(errText), errText)
+	}
+}
+
+func ParseTokensOrder(value string, defaultValue gtsmodel.TokensOrderBy) (gtsmodel.TokensOrderBy, gtserror.WithCode) {
+	switch strings.ToLower(value) {
+	case "":
+		return defaultValue, nil
+	case "last_used":
+		return gtsmodel.TokensOrderByLastUsed, nil
+	case "created":
+		return gtsmodel.TokensOrderByCreated, nil
+	default:
+		const errText = "invalid value for order, valid values are '', 'last_used' (default), or 'created'"
+		return gtsmodel.TokensOrderByUnknown, gtserror.NewErrorBadRequest(errors.New(errText), errText)
+	}
+}
+
+/*
+	Parse functions for *REQUIRED* parameters.
+*/
+
+func ParseAPIVersion(value string, availableVersion ...string) (string, gtserror.WithCode) {
+	key := APIVersionKey
+
+	if value == "" {
+		return "", requiredError(key)
+	}
+
+	for _, av := range availableVersion {
+		if value == av {
+			return value, nil
+		}
+	}
+
+	err := fmt.Errorf(
+		"invalid API version, valid versions for this path are [%s]",
+		strings.Join(availableVersion, ", "),
+	)
+	return "", gtserror.NewErrorBadRequest(err, err.Error())
+}
+
+func ParseID(value string) (string, gtserror.WithCode) {
+	key := IDKey
+
+	if value == "" {
+		return "", requiredError(key)
+	}
+
+	// ULIDs are always uppercase.
+	value = strings.ToUpper(value)
+
+	return value, nil
+}
+
+func ParseTargetAccountID(value string) (string, gtserror.WithCode) {
+	key := TargetAccountIDKey
+
+	if value == "" {
+		return "", requiredError(key)
+	}
+
+	// ULIDs are always uppercase.
+	value = strings.ToUpper(value)
+
+	return value, nil
+}
+
+func ParseRelayMatcherID(value string) (string, gtserror.WithCode) {
+	key := RelayMatcherIDKey
+
+	if value == "" {
+		return "", requiredError(key)
+	}
+
+	// ULIDs are always uppercase.
+	value = strings.ToUpper(value)
+
+	return value, nil
+}
+
+func ParseSearchLookup(value string) (string, gtserror.WithCode) {
+	key := SearchLookupKey
+
+	if value == "" {
+		return "", requiredError(key)
+	}
+
+	return value, nil
+}
+
+func ParseSearchQuery(value string) (string, gtserror.WithCode) {
+	key := SearchQueryKey
+
+	if value == "" {
+		return "", requiredError(key)
+	}
+
+	return value, nil
+}
+
+func ParseTagName(value string) (string, gtserror.WithCode) {
+	key := TagNameKey
+
+	if value == "" {
+		return "", requiredError(key)
+	}
+
+	return value, nil
+}
+
+func ParseUsername(value string) (string, gtserror.WithCode) {
+	key := UsernameKey
+
+	if value == "" {
+		return "", requiredError(key)
+	}
+
+	// Usernames on our instance are always lowercase.
+	// TODO: Update this when we allow different cases etc.
+	// See: https://codeberg.org/superseriousbusiness/gotosocial/issues/1813
+	value = strings.ToLower(value)
+
+	return value, nil
+}
+
+/*
+	Internal functions
+*/
+
+func parseBool(value string, defaultValue bool, key string) (bool, gtserror.WithCode) {
+	if value == "" {
+		return defaultValue, nil
+	}
+
+	i, err := strconv.ParseBool(value)
+	if err != nil {
+		return defaultValue, parseError(key, value, defaultValue, err)
+	}
+
+	return i, nil
+}
+
+func parseBoolPtr(value string, defaultValue *bool, key string) (*bool, gtserror.WithCode) {
+	if value == "" {
+		return defaultValue, nil
+	}
+
+	i, err := strconv.ParseBool(value)
+	if err != nil {
+		return defaultValue, parseError(key, value, defaultValue, err)
+	}
+
+	return &i, nil
+}
+
+func parseInt(value string, defaultValue int, max int, min int, key string) (int, gtserror.WithCode) {
+	if value == "" {
+		return defaultValue, nil
+	}
+
+	i, err := strconv.Atoi(value)
+	if err != nil {
+		return defaultValue, parseError(key, value, defaultValue, err)
+	}
+
+	if i > max {
+		i = max
+	} else if i < min {
+		i = min
+	}
+
+	return i, nil
+}
+
+func parsePresent(value string) (bool, gtserror.WithCode) {
+	if value == "" {
+		return false, nil
+	}
+
+	return true, nil
+}
+
+// parseError returns gtserror.WithCode set to 400 Bad Request, to indicate
+// to the caller that a key was set to a value that could not be parsed.
+func parseError(key string, value, defaultValue any, err error) gtserror.WithCode {
+	err = fmt.Errorf("error parsing key %s with value %s as %T: %w", key, value, defaultValue, err)
+	return gtserror.NewErrorBadRequest(err, err.Error())
+}
+
+// requiredError returns gtserror.WithCode set to 400 Bad Request, to indicate
+// to the caller a required key value was not provided, or was empty.
+func requiredError(key string) gtserror.WithCode {
+	err := fmt.Errorf("required key %s was not set or had empty value", key)
+	return gtserror.NewErrorBadRequest(err, err.Error())
+}

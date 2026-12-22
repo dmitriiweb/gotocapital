@@ -1,0 +1,477 @@
+// GoToSocial
+// Copyright (C) GoToSocial Authors admin@gotosocial.org
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//
+// This program is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with this program.  If not, see <http://www.gnu.org/licenses/>.
+
+package bundb
+
+import (
+	"context"
+	"errors"
+	"slices"
+
+	"code.superseriousbusiness.org/gotosocial/internal/db"
+	"code.superseriousbusiness.org/gotosocial/internal/gtscontext"
+	"code.superseriousbusiness.org/gotosocial/internal/gtserror"
+	"code.superseriousbusiness.org/gotosocial/internal/gtsmodel"
+	"code.superseriousbusiness.org/gotosocial/internal/paging"
+	"code.superseriousbusiness.org/gotosocial/internal/state"
+	"code.superseriousbusiness.org/gotosocial/internal/util"
+	"github.com/uptrace/bun"
+	"github.com/uptrace/bun/dialect"
+)
+
+type timelineDB struct {
+	db    *bun.DB
+	state *state.State
+}
+
+func (t *timelineDB) GetHomeTimeline(ctx context.Context, accountID string, page *paging.Page) ([]*gtsmodel.Status, error) {
+	// Get IDs of followed accounts whose
+	// statuses should be in the home timeline.
+	accountIDs, err := t.getHomeAccountIDs(ctx, accountID)
+	if err != nil {
+		return nil, gtserror.Newf("error getting home account ids: %w", err)
+	}
+
+	return t.timelineForAccountIDs(ctx, accountIDs, page)
+}
+
+func (t *timelineDB) GetPublicTimeline(ctx context.Context, page *paging.Page) ([]*gtsmodel.Status, error) {
+	q, err := statusTimelineQuery(t.db,
+
+		// Paging
+		// params.
+		page,
+
+		func(q *bun.SelectQuery) (*bun.SelectQuery, error) {
+			// Public only.
+			q = q.Where("? = ?", bun.Ident("status.visibility"), gtsmodel.VisibilityPublic)
+
+			// Ignore boosts.
+			q = q.Where("? IS NULL", bun.Ident("status.boost_of_id"))
+
+			// Only include statuses that aren't pending approval.
+			q = q.Where(db.BitNotSet("flags", gtsmodel.StatusFlagPendingApproval))
+
+			// Only include statuses that aren't deleted (stubbed-out).
+			q = q.Where(db.BitNotSet("flags", gtsmodel.StatusFlagDeleted))
+
+			return q, nil
+		},
+	)
+	if err != nil {
+		return nil, err
+	}
+
+	return loadStatusTimelineQuery(ctx, t.state, page, q)
+}
+
+func (t *timelineDB) GetLocalTimeline(ctx context.Context, page *paging.Page) ([]*gtsmodel.Status, error) {
+	q, err := statusTimelineQuery(t.db,
+
+		// Paging
+		// params.
+		page,
+
+		func(q *bun.SelectQuery) (*bun.SelectQuery, error) {
+			// Local only.
+			q = q.Where(db.BitIsSet("status.flags", gtsmodel.StatusFlagLocal))
+
+			// Public only.
+			q = q.Where("? = ?", bun.Ident("status.visibility"), gtsmodel.VisibilityPublic)
+
+			// Only include statuses that aren't pending approval.
+			q = q.Where(db.BitNotSet("status.flags", gtsmodel.StatusFlagPendingApproval))
+
+			// Only include statuses that aren't deleted (stubbed-out).
+			q = q.Where(db.BitNotSet("flags", gtsmodel.StatusFlagDeleted))
+
+			// Ignore boosts.
+			q = q.Where("? IS NULL", bun.Ident("status.boost_of_id"))
+
+			return q, nil
+		},
+	)
+	if err != nil {
+		return nil, err
+	}
+
+	return loadStatusTimelineQuery(ctx, t.state, page, q)
+}
+
+// TODO optimize this query and the logic here, because it's slow as balls -- it takes like a literal second to return with a limit of 20!
+// It might be worth serving it through a timeline instead of raw DB queries, like we do for Home feeds.
+func (t *timelineDB) GetFavedTimeline(ctx context.Context, accountID string, maxID string, minID string, limit int) ([]*gtsmodel.Status, string, string, error) {
+
+	// Ensure reasonable
+	if limit < 0 {
+		limit = 0
+	}
+
+	// Make educated guess for slice size
+	faves := make([]*gtsmodel.StatusFave, 0, limit)
+
+	fq := t.db.
+		NewSelect().
+		Model(&faves).
+		Where("? = ?", bun.Ident("status_fave.account_id"), accountID).
+		Order("status_fave.id DESC")
+
+	if maxID != "" {
+		fq = fq.Where("? < ?", bun.Ident("status_fave.id"), maxID)
+	}
+
+	if minID != "" {
+		fq = fq.Where("? > ?", bun.Ident("status_fave.id"), minID)
+	}
+
+	if limit > 0 {
+		fq = fq.Limit(int64(limit))
+	}
+
+	err := fq.Scan(ctx)
+	if err != nil {
+		return nil, "", "", err
+	}
+
+	if len(faves) == 0 {
+		return nil, "", "", db.ErrNoEntries
+	}
+
+	// Sort by favourite ID rather than status ID
+	slices.SortFunc(faves, func(a, b *gtsmodel.StatusFave) int {
+		const k = -1
+		switch {
+		case a.ID > b.ID:
+			return +k
+		case a.ID < b.ID:
+			return -k
+		default:
+			return 0
+		}
+	})
+
+	// Convert list of faves to status IDs.
+	statusIDs := make([]string, len(faves))
+	if len(statusIDs) != len(faves) {
+		panic(gtserror.New("bound check elimination"))
+	}
+	for i, fave := range faves {
+		statusIDs[i] = fave.StatusID
+	}
+
+	statuses, err := t.state.DB.GetStatusesByIDs(ctx, statusIDs)
+	if err != nil {
+		return nil, "", "", err
+	}
+
+	nextMaxID := faves[len(faves)-1].ID
+	prevMinID := faves[0].ID
+	return statuses, nextMaxID, prevMinID, nil
+}
+
+func (t *timelineDB) GetListTimeline(ctx context.Context, listID string, page *paging.Page) ([]*gtsmodel.Status, error) {
+	// Get IDs of accounts contained in this list.
+	accountIDs, err := t.state.DB.GetAccountIDsInList(ctx, listID, nil)
+	if err != nil {
+		return nil, gtserror.Newf("error getting account IDs in list: %w", err)
+	}
+
+	return t.timelineForAccountIDs(ctx, accountIDs, page)
+}
+
+func (t *timelineDB) GetTagTimeline(ctx context.Context, tagID string, page *paging.Page) ([]*gtsmodel.Status, error) {
+	q, err := statusTimelineQuery(t.db,
+
+		// Paging
+		// params.
+		page,
+
+		// The actual meat of the list-timeline query, outside of any
+		// paging params, selects by status tags with public visibility.
+		func(q *bun.SelectQuery) (*bun.SelectQuery, error) {
+			q = q.Join("INNER JOIN ? ON ? = ?",
+				bun.Ident("status_to_tags"),
+				bun.Ident("status.id"), bun.Ident("status_to_tags.status_id"))
+
+			// This tag only.
+			q = q.Where("? = ?", bun.Ident("status_to_tags.tag_id"), tagID)
+
+			// Public only.
+			q = q.Where("? = ?", bun.Ident("status.visibility"), gtsmodel.VisibilityPublic)
+
+			return q, nil
+		},
+	)
+	if err != nil {
+		return nil, err
+	}
+
+	return loadStatusTimelineQuery(ctx, t.state, page, q)
+}
+
+func (t *timelineDB) getHomeAccountIDs(ctx context.Context, accountID string) ([]string, error) {
+	return t.state.Caches.DB.HomeAccountIDs.Load(accountID, func() ([]string, error) {
+		// As this is the home timeline, it should be
+		// populated by statuses from accounts followed
+		// by accountID, and posts from accountID itself.
+		// So, begin by seeing who accountID follows.
+		follows, err := t.state.DB.GetAccountFollows(
+			gtscontext.SetBarebones(ctx),
+			accountID,
+			nil, // select all
+		)
+		if err != nil && !errors.Is(err, db.ErrNoEntries) {
+			return nil, gtserror.Newf("db error getting follows for account %s: %w", accountID, err)
+		}
+
+		// To take account of exclusive lists, get all of this account's
+		// lists, so we can filter out follows that are in exclusive lists.
+		lists, err := t.state.DB.GetListsByAccountID(ctx, accountID)
+		if err != nil && !errors.Is(err, db.ErrNoEntries) {
+			return nil, gtserror.Newf("db error getting lists for account %s: %w", accountID, err)
+		}
+
+		// Index all follow IDs that fall in exclusive lists.
+		ignoreFollowIDs := make(map[string]struct{})
+		for _, list := range lists {
+			if !*list.Exclusive {
+				// Not exclusive,
+				// we don't care.
+				continue
+			}
+
+			// Fetch all follow IDs of the entries ccontained in this list.
+			listFollowIDs, err := t.state.DB.GetFollowIDsInList(ctx, list.ID, nil)
+			if err != nil && !errors.Is(err, db.ErrNoEntries) {
+				return nil, gtserror.Newf("db error getting list entry follow ids: %w", err)
+			}
+
+			// Exclusive list, index all its follow IDs.
+			for _, followID := range listFollowIDs {
+				ignoreFollowIDs[followID] = struct{}{}
+			}
+		}
+
+		// Extract just the accountID from each follow,
+		// ignoring follows that are in exclusive lists.
+		targetAccountIDs := make([]string, 0, len(follows)+1)
+		for _, f := range follows {
+			_, ignore := ignoreFollowIDs[f.ID]
+			if !ignore {
+				targetAccountIDs = append(
+					targetAccountIDs,
+					f.TargetAccountID,
+				)
+			}
+		}
+
+		// Add accountID itself as a pseudo follow so that
+		// accountID can see its own posts in the timeline.
+		targetAccountIDs = append(targetAccountIDs, accountID)
+		return targetAccountIDs, nil
+	})
+}
+
+// timelineForAccountIDs returns a paged timeline which
+// contains only statuses authored by the given account IDs.
+// This can be used for both home and list timeline queries.
+//
+// This function executes a different query layout depending
+// on whether Postgres or SQLite is being used as the db driver.
+//
+// See https://codeberg.org/superseriousbusiness/gotosocial/issues/4757.
+func (t *timelineDB) timelineForAccountIDs(
+	ctx context.Context,
+	accountIDs []string,
+	page *paging.Page,
+) ([]*gtsmodel.Status, error) {
+	// Convert account IDs to bun VALUES query type.
+	values := t.db.NewValues(util.Ptr(toAccountIDValues(accountIDs)))
+
+	switch t.db.Dialect().Name() {
+	case dialect.SQLite:
+		// In SQLite "Join" on CTE values to select
+		// only statuses belonging to account IDs.
+		q, err := statusTimelineQuery(t.db,
+
+			// Paging
+			// params.
+			page,
+
+			func(q *bun.SelectQuery) (*bun.SelectQuery, error) {
+				q = q.
+					// Select only statuses
+					// that match account ID.
+					With("_data", values).
+					Table("_data").
+					Where("? = ?", bun.Ident("status.account_id"), bun.Ident("_data.account_id")).
+
+					// Only include statuses that aren't pending approval.
+					Where(db.BitNotSet("flags", gtsmodel.StatusFlagPendingApproval)).
+
+					// Only include statuses that aren't deleted (stubbed-out).
+					Where(db.BitNotSet("flags", gtsmodel.StatusFlagDeleted))
+
+				return q, nil
+			},
+		)
+		if err != nil {
+			return nil, err
+		}
+
+		return loadStatusTimelineQuery(ctx, t.state, page, q)
+
+	case dialect.PG:
+		// For performance reasons in Postgres
+		// it's better to use a CROSS JOIN LATERAL.
+
+		// Build the inner statuses query.
+		innerQ, err := statusTimelineQuery(t.db,
+
+			// Paging
+			// params.
+			page,
+
+			func(q *bun.SelectQuery) (*bun.SelectQuery, error) {
+				q = q.
+					// Select only statuses
+					// that match account ID.
+					Where("? = ?", bun.Ident("status.account_id"), bun.Ident("_data.account_id")).
+
+					// Only include statuses that aren't pending approval.
+					Where(db.BitNotSet("flags", gtsmodel.StatusFlagPendingApproval)).
+
+					// Only include statuses that aren't deleted (stubbed-out).
+					Where(db.BitNotSet("flags", gtsmodel.StatusFlagDeleted))
+
+				return q, nil
+			},
+		)
+		if err != nil {
+			return nil, err
+		}
+
+		// Provide the account id values as a table and do a
+		// CROSS JOIN LATERAL so the inner query can use them.
+		q := t.db.NewSelect().
+			TableExpr("(?) as ?(?)", values, bun.Ident("_data"), bun.Ident("account_id")).
+			// Select status.id
+			// from the inner query.
+			Column("status.id").
+			Join("CROSS JOIN LATERAL (?) AS ?", innerQ, bun.Ident("status"))
+
+		// Set query ordering.
+		if page.Order().Ascending() {
+			q = q.OrderExpr("? ASC", bun.Ident("status.id"))
+		} else /* i.e. descending */ {
+			q = q.OrderExpr("? DESC", bun.Ident("status.id"))
+		}
+
+		// A limit should always
+		// be supplied for this.
+		q = q.Limit(int64(page.Limit))
+
+		return loadStatusTimelineQuery(ctx, t.state, page, q)
+
+	default:
+		panic("unreachable")
+	}
+}
+
+// statusTimelineQuery returns a *bun.SelectQuery for loading
+// a status timeline. The query can have parameters injected
+// to it by callers using the provided query function.
+// Parameters will be injected *before* paging.
+func statusTimelineQuery(
+	db *bun.DB,
+	page *paging.Page,
+	parameterize func(*bun.SelectQuery) (*bun.SelectQuery, error),
+) (*bun.SelectQuery, error) {
+	if page == nil || page.Limit < 1 {
+		panic("paging is required")
+	}
+
+	// Extract page params.
+	minID := page.Min.Value
+	maxID := page.Max.Value
+	limit := page.Limit
+	order := page.Order()
+
+	// Now start building the database query.
+	//
+	// Select the following:
+	// - status ID
+	q := db.NewSelect().
+		TableExpr("? AS ?", bun.Ident("statuses"), bun.Ident("status")).
+		Column("status.id")
+
+	// Inject caller
+	// query parameters.
+	q, err := parameterize(q)
+	if err != nil {
+		return nil, err
+	}
+
+	if maxID != "" {
+		// Set a maximum ID boundary if was given.
+		q = q.Where("? < ?", bun.Ident("status.id"), maxID)
+	}
+
+	if minID != "" {
+		// Set a minimum ID boundary if was given.
+		q = q.Where("? > ?", bun.Ident("status.id"), minID)
+	}
+
+	// Set query ordering.
+	if order.Ascending() {
+		q = q.OrderExpr("? ASC", bun.Ident("status.id"))
+	} else /* i.e. descending */ {
+		q = q.OrderExpr("? DESC", bun.Ident("status.id"))
+	}
+
+	// A limit should always
+	// be supplied for this.
+	q = q.Limit(int64(limit))
+
+	return q, nil
+}
+
+// loadStatusTimelinePage loads the given status
+// timeline query into a slice of statuses.
+func loadStatusTimelineQuery(
+	ctx context.Context,
+	state *state.State,
+	page *paging.Page,
+	q *bun.SelectQuery,
+) (
+	[]*gtsmodel.Status,
+	error,
+) {
+	// Extract page params.
+	limit := page.Limit
+
+	// Pre-allocate slice of IDs as dest.
+	statusIDs := make([]string, 0, limit)
+
+	// Perform query into status ID slice.
+	if err := q.Scan(ctx, &statusIDs); err != nil {
+		return nil, err
+	}
+
+	// Fetch statuses from DB / cache with given IDs.
+	return state.DB.GetStatusesByIDs(ctx, statusIDs)
+}
